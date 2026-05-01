@@ -13,7 +13,7 @@ const { readRepositories, writeRepositories, readSettings, writeSettings } = req
 const { createOperationLogger } = require("./utils/opLogs");
 
 const app = express();
-const port = Number(process.env.PORT || 8050);
+const port = Number(process.env.PORT || 3050);
 let autoPullTimer = null;
 
 function normalizeRemoteUrl(url) {
@@ -52,10 +52,33 @@ function buildAutoDescription(scanned) {
 }
 
 function selectFolderBySystemDialog() {
+  const errors = [];
   try {
     if (process.platform === "win32") {
-      const command = `powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){Write-Output $d.SelectedPath}"`;
-      return open.execSync(command, { encoding: "utf-8" }).trim();
+      const scripts = [
+        // 仅使用一种目录选择方式，避免用户取消后再次弹窗。
+        "$shell = New-Object -ComObject Shell.Application; $folder = $shell.BrowseForFolder(0, '请选择项目目录', 0, 0); [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; if ($folder -ne $null) { Write-Output $folder.Self.Path } else { Write-Output '__CANCELLED__' }",
+      ];
+      for (let i = 0; i < scripts.length; i += 1) {
+        const script = scripts[i];
+        try {
+          const output = open.execFileSync(
+            "powershell.exe",
+            ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", script],
+            { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] },
+          ).trim();
+          if (output === "__CANCELLED__") return "";
+          if (output) return output;
+          return "";
+        } catch (error) {
+          errors.push(error?.stderr?.toString?.() || error.message);
+          // 仅当当前策略执行错误时才允许继续尝试下一策略。
+          if (i === scripts.length - 1) {
+            throw new Error(errors.join(" | "));
+          }
+        }
+      }
+      return "";
     }
     if (process.platform === "darwin") {
       const command = `osascript -e 'POSIX path of (choose folder with prompt "请选择项目目录")'`;
@@ -64,6 +87,7 @@ function selectFolderBySystemDialog() {
     const command = `zenity --file-selection --directory --title="请选择项目目录"`;
     return open.execSync(command, { encoding: "utf-8" }).trim();
   } catch (error) {
+    console.error("selectFolderBySystemDialog failed:", error.message);
     return "";
   }
 }
@@ -326,6 +350,35 @@ app.post("/api/scheduler/run", async (req, res) => {
   }
 });
 
+app.delete("/api/scheduler/history", (req, res) => {
+  const settings = readSettings();
+  const next = {
+    ...settings,
+    runHistory: [],
+  };
+  writeSettings(next);
+  return res.json({ success: true, data: next, message: "更新历史已清空" });
+});
+
+app.delete("/api/scheduler/history/:startedAt", (req, res) => {
+  const startedAt = decodeURIComponent(req.params.startedAt || "");
+  if (!startedAt) {
+    return res.status(400).json({ success: false, message: "startedAt 参数不能为空" });
+  }
+  const settings = readSettings();
+  const history = Array.isArray(settings.runHistory) ? settings.runHistory : [];
+  const nextHistory = history.filter((item) => String(item?.startedAt || "") !== startedAt);
+  if (nextHistory.length === history.length) {
+    return res.status(404).json({ success: false, message: "未找到对应历史记录" });
+  }
+  const next = {
+    ...settings,
+    runHistory: nextHistory,
+  };
+  writeSettings(next);
+  return res.json({ success: true, data: next, message: "历史记录已删除" });
+});
+
 const webDistPath = path.resolve(__dirname, "../web/dist");
 app.use(express.static(webDistPath));
 
@@ -337,7 +390,7 @@ app.listen(port, () => {
   resetAutoPullScheduler();
   console.log(`Git Manager server running at http://localhost:${port}`);
   if (process.env.NODE_ENV !== "production") {
-    const url = `http://localhost:${port}`;
+    const url = process.env.DEV_WEB_URL || "http://localhost:3050";
     const command =
       process.platform === "win32"
         ? `start ${url}`

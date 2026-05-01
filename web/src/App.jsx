@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 
 const DETAIL_TABS = [
@@ -39,6 +39,9 @@ function App() {
   const [riskFilter, setRiskFilter] = useState("");
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
+  const [busyMap, setBusyMap] = useState({});
+  const [folderDialogBusy, setFolderDialogBusy] = useState(false);
+  const folderDialogLockRef = useRef(false);
   const [selectedIds, setSelectedIds] = useState([]);
   const [expandedHistoryKeys, setExpandedHistoryKeys] = useState([]);
   const [failOnlyHistoryKeys, setFailOnlyHistoryKeys] = useState([]);
@@ -82,15 +85,48 @@ function App() {
   });
 
   async function request(url, options = {}) {
-    const response = await fetch(url, {
-      headers: { "Content-Type": "application/json" },
-      ...options,
-    });
-    const data = await response.json();
+    let response;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    try {
+      response = await fetch(url, {
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        ...options,
+      });
+    } catch (error) {
+      if (error?.name === "AbortError") {
+        throw new Error("请求超时，请检查后端服务是否正常（http://localhost:8050）");
+      }
+      throw new Error("无法连接后端服务（http://localhost:8050），请先启动后端");
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    let data;
+    try {
+      data = await response.json();
+    } catch (error) {
+      throw new Error("后端返回数据格式异常");
+    }
+
     if (!response.ok || !data.success) {
       throw new Error(data.message || "请求失败");
     }
     return data.data;
+  }
+
+  function isBusy(key) {
+    return Boolean(busyMap[key]);
+  }
+
+  async function runWithBusy(key, action) {
+    setBusyMap((prev) => ({ ...prev, [key]: true }));
+    try {
+      return await action();
+    } finally {
+      setBusyMap((prev) => ({ ...prev, [key]: false }));
+    }
   }
 
   async function loadRepositories() {
@@ -137,38 +173,44 @@ function App() {
       return;
     }
     try {
-      setLoading(true);
-      await request("/api/repositories", {
-        method: "POST",
-        body: JSON.stringify(formData),
+      await runWithBusy("addRepo", async () => {
+        await request("/api/repositories", {
+          method: "POST",
+          body: JSON.stringify(formData),
+        });
       });
       setFormData({ localPath: "", description: "" });
       setMessage("仓库添加成功");
       await loadRepositories();
     } catch (error) {
       setMessage(error.message);
-      setLoading(false);
     }
   }
 
   async function handlePickLocalFolder() {
+    if (folderDialogLockRef.current) return;
+    folderDialogLockRef.current = true;
+    setFolderDialogBusy(true);
+    setMessage("正在打开系统目录选择窗口...");
     try {
-      const data = await request("/api/system/select-folder");
+      const data = await runWithBusy("pickLocalFolder", () => request("/api/system/select-folder"));
       setFormData((prev) => ({ ...prev, localPath: data.path }));
+      setMessage("已选择文件夹");
     } catch (error) {
       setMessage(error.message);
+    } finally {
+      folderDialogLockRef.current = false;
+      setFolderDialogBusy(false);
     }
   }
 
   async function handleRescan(id) {
     try {
-      setLoading(true);
-      await request(`/api/repositories/${id}/scan`, { method: "POST" });
+      await runWithBusy(`rescan:${id}`, () => request(`/api/repositories/${id}/scan`, { method: "POST" }));
       setMessage("重新扫描完成");
       await loadRepositories();
     } catch (error) {
       setMessage(error.message);
-      setLoading(false);
     }
   }
 
@@ -179,11 +221,12 @@ function App() {
       return;
     }
     try {
-      setLoading(true);
-      await request("/api/remote/sync", {
-        method: "POST",
-        body: JSON.stringify(remoteForm),
-      });
+      await runWithBusy("remoteSync", () =>
+        request("/api/remote/sync", {
+          method: "POST",
+          body: JSON.stringify(remoteForm),
+        }),
+      );
       setMessage("远程仓库同步完成");
       setRemoteForm({
         remoteUrl: "",
@@ -196,16 +239,23 @@ function App() {
       await loadScheduler();
     } catch (error) {
       setMessage(error.message);
-      setLoading(false);
     }
   }
 
   async function handlePickFolder() {
+    if (folderDialogLockRef.current) return;
+    folderDialogLockRef.current = true;
+    setFolderDialogBusy(true);
+    setMessage("正在打开系统目录选择窗口...");
     try {
-      const data = await request("/api/system/select-folder");
+      const data = await runWithBusy("pickRemoteFolder", () => request("/api/system/select-folder"));
       setRemoteForm((prev) => ({ ...prev, targetPath: data.path }));
+      setMessage("已选择文件夹");
     } catch (error) {
       setMessage(error.message);
+    } finally {
+      folderDialogLockRef.current = false;
+      setFolderDialogBusy(false);
     }
   }
 
@@ -241,23 +291,53 @@ function App() {
     }
   }
 
+  async function handleDeleteHistoryRecord(startedAt) {
+    if (!startedAt) return;
+    const confirmed = window.confirm("确认删除这条更新历史记录？");
+    if (!confirmed) return;
+    try {
+      await runWithBusy(`historyDelete:${startedAt}`, () =>
+        request(`/api/scheduler/history/${encodeURIComponent(startedAt)}`, { method: "DELETE" }),
+      );
+      setMessage("历史记录已删除");
+      await loadScheduler();
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
+  async function handleClearHistory() {
+    const confirmed = window.confirm("确认清空全部更新历史记录？该操作不可恢复。");
+    if (!confirmed) return;
+    try {
+      await runWithBusy("historyClear", () => request("/api/scheduler/history", { method: "DELETE" }));
+      setExpandedHistoryKeys([]);
+      setFailOnlyHistoryKeys([]);
+      setHistoryPage(1);
+      setMessage("更新历史已清空");
+      await loadScheduler();
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
   async function handleBatchScan() {
     if (!selectedIds.length) {
       setMessage("请先选择仓库");
       return;
     }
     try {
-      setLoading(true);
-      await request("/api/repositories/batch/scan", {
-        method: "POST",
-        body: JSON.stringify({ ids: selectedIds }),
-      });
+      await runWithBusy("batchScan", () =>
+        request("/api/repositories/batch/scan", {
+          method: "POST",
+          body: JSON.stringify({ ids: selectedIds }),
+        }),
+      );
       setMessage(`批量扫描完成，共 ${selectedIds.length} 个`);
       setSelectedIds([]);
       await loadRepositories();
     } catch (error) {
       setMessage(error.message);
-      setLoading(false);
     }
   }
 
@@ -267,17 +347,17 @@ function App() {
       return;
     }
     try {
-      setLoading(true);
-      await request("/api/repositories/batch/pull", {
-        method: "POST",
-        body: JSON.stringify({ ids: selectedIds }),
-      });
+      await runWithBusy("batchPull", () =>
+        request("/api/repositories/batch/pull", {
+          method: "POST",
+          body: JSON.stringify({ ids: selectedIds }),
+        }),
+      );
       setMessage(`批量 Pull 完成，共 ${selectedIds.length} 个`);
       setSelectedIds([]);
       await loadRepositories();
     } catch (error) {
       setMessage(error.message);
-      setLoading(false);
     }
   }
 
@@ -295,13 +375,11 @@ function App() {
     const confirmed = window.confirm("确认仅从列表移除该仓库？不会删除磁盘文件。");
     if (!confirmed) return;
     try {
-      setLoading(true);
-      await request(`/api/repositories/${id}`, { method: "DELETE" });
+      await runWithBusy(`remove:${id}`, () => request(`/api/repositories/${id}`, { method: "DELETE" }));
       setMessage("仓库已从列表移除");
       await loadRepositories();
     } catch (error) {
       setMessage(error.message);
-      setLoading(false);
     }
   }
 
@@ -309,13 +387,11 @@ function App() {
     const confirmed = window.confirm("确认删除该仓库？将删除列表记录和磁盘中的仓库文件，且不可恢复。");
     if (!confirmed) return;
     try {
-      setLoading(true);
-      await request(`/api/repositories/${id}/destroy`, { method: "DELETE" });
+      await runWithBusy(`delete:${id}`, () => request(`/api/repositories/${id}/destroy`, { method: "DELETE" }));
       setMessage("仓库已删除（含磁盘文件）");
       await loadRepositories();
     } catch (error) {
       setMessage(error.message);
-      setLoading(false);
     }
   }
 
@@ -342,17 +418,17 @@ function App() {
     const enabled = Boolean(scheduleModal.enabled);
     const intervalMinutes = Math.max(Number(scheduleModal.intervalMinutes || 60), 1);
     try {
-      setLoading(true);
-      await request(`/api/repositories/${repo.id}/schedule`, {
-        method: "POST",
-        body: JSON.stringify({ enabled, intervalMinutes }),
-      });
+      await runWithBusy(`scheduleSave:${repo.id}`, () =>
+        request(`/api/repositories/${repo.id}/schedule`, {
+          method: "POST",
+          body: JSON.stringify({ enabled, intervalMinutes }),
+        }),
+      );
       setMessage(enabled ? "定时更新已启用" : "定时更新已关闭");
       closeScheduleModal();
       await loadRepositories();
     } catch (error) {
       setMessage(error.message);
-      setLoading(false);
     }
   }
 
@@ -362,13 +438,13 @@ function App() {
       return;
     }
     try {
-      setLoading(true);
-      await request(`/api/repositories/${repo.id}/schedule/run`, { method: "POST" });
+      await runWithBusy(`scheduleRun:${repo.id}`, () =>
+        request(`/api/repositories/${repo.id}/schedule/run`, { method: "POST" }),
+      );
       setMessage("已执行该仓库更新");
       await loadRepositories();
     } catch (error) {
       setMessage(error.message);
-      setLoading(false);
     }
   }
 
@@ -404,10 +480,13 @@ function App() {
 
   function startResize(columnKey, event) {
     event.preventDefault();
+    event.stopPropagation();
     const startX = event.clientX;
     const current = columns.find((item) => item.key === columnKey);
     if (!current) return;
     const startWidth = current.width;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
 
     function onMove(moveEvent) {
       const delta = moveEvent.clientX - startX;
@@ -420,6 +499,8 @@ function App() {
     function onUp() {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
     }
 
     window.addEventListener("mousemove", onMove);
@@ -603,7 +684,7 @@ function App() {
             }
             placeholder="本地仓库路径（例如：D:/code/react）"
           />
-          <button type="button" onClick={handlePickLocalFolder} disabled={loading}>
+          <button type="button" onClick={handlePickLocalFolder} disabled={folderDialogBusy || isBusy("pickLocalFolder")}>
             选择文件夹
           </button>
           <input
@@ -613,8 +694,8 @@ function App() {
             }
             placeholder="备注（可选，不填则自动提取项目说明）"
           />
-          <button type="submit" disabled={loading}>
-            {loading ? "处理中..." : "添加并扫描"}
+          <button type="submit" disabled={isBusy("addRepo")}>
+            {isBusy("addRepo") ? "处理中..." : "添加并扫描"}
           </button>
         </form>
           </section>
@@ -636,7 +717,7 @@ function App() {
                 }
                 placeholder="本地目标路径（sync/clone-only 新仓库时必填）"
               />
-              <button type="button" onClick={handlePickFolder} disabled={loading}>
+              <button type="button" onClick={handlePickFolder} disabled={folderDialogBusy || isBusy("pickRemoteFolder")}>
                 选择文件夹
               </button>
               <input
@@ -663,7 +744,7 @@ function App() {
                 <option value="update-only">仅更新（仓库必须已存在）</option>
                 <option value="clone-only">仅克隆（仓库必须不存在）</option>
               </select>
-              <button type="submit" disabled={loading}>
+              <button type="submit" disabled={isBusy("remoteSync")}>
                 摘取/更新项目
               </button>
             </form>
@@ -739,7 +820,7 @@ function App() {
               onChange={(event) => setKeyword(event.target.value)}
               placeholder="搜索仓库名称、路径、备注"
             />
-            <button type="button" onClick={loadRepositories} disabled={loading}>
+            <button type="button" onClick={loadRepositories}>
               搜索
             </button>
             <select value={languageFilter} onChange={(e) => setLanguageFilter(e.target.value)}>
@@ -756,10 +837,10 @@ function App() {
               <option value="medium">中风险</option>
               <option value="high">高风险</option>
             </select>
-            <button type="button" onClick={handleBatchScan} disabled={loading || !selectedIds.length}>
+            <button type="button" onClick={handleBatchScan} disabled={isBusy("batchScan") || !selectedIds.length}>
               批量扫描
             </button>
-            <button type="button" onClick={handleBatchPull} disabled={loading || !selectedIds.length}>
+            <button type="button" onClick={handleBatchPull} disabled={isBusy("batchPull") || !selectedIds.length}>
               批量 Pull
             </button>
           </div>
@@ -767,6 +848,11 @@ function App() {
         {message ? <p className="message">{message}</p> : null}
         <div className="table-wrap">
           <table className="repo-table">
+            <colgroup>
+              {columns.map((column) => (
+                <col key={column.key} style={{ width: `${column.width}px` }} />
+              ))}
+            </colgroup>
             <thead>
               <tr>
                 {columns.map((column) => (
@@ -781,9 +867,12 @@ function App() {
                         {column.label}
                         {sortConfig.key === column.key ? (sortConfig.order === "asc" ? " ▲" : " ▼") : ""}
                       </button>
-                      <span
+                      <button
+                        type="button"
                         className="resize-handle"
+                        aria-label={`调整${column.label}列宽`}
                         onMouseDown={(event) => startResize(column.key, event)}
+                        onClick={(event) => event.stopPropagation()}
                       />
                     </div>
                   </th>
@@ -840,22 +929,22 @@ function App() {
                   <td className="path-cell">{repo.localPath}</td>
                   <td>
                     <div className="action-cell">
-                      <button type="button" onClick={() => loadDetail(repo, "overview")} disabled={loading}>
+                      <button type="button" onClick={() => loadDetail(repo, "overview")}>
                         详情
                       </button>
-                      <button type="button" onClick={() => handleRescan(repo.id)} disabled={loading}>
+                      <button type="button" onClick={() => handleRescan(repo.id)} disabled={isBusy(`rescan:${repo.id}`)}>
                         重扫
                       </button>
-                      <button type="button" onClick={() => handleRemoveRepository(repo.id)} disabled={loading}>
+                      <button type="button" onClick={() => handleRemoveRepository(repo.id)} disabled={isBusy(`remove:${repo.id}`)}>
                         移除
                       </button>
-                      <button type="button" onClick={() => handleDeleteRepository(repo.id)} disabled={loading}>
+                      <button type="button" onClick={() => handleDeleteRepository(repo.id)} disabled={isBusy(`delete:${repo.id}`)}>
                         删除
                       </button>
-                      <button type="button" onClick={() => openScheduleModal(repo)} disabled={loading}>
+                      <button type="button" onClick={() => openScheduleModal(repo)}>
                         定时设置
                       </button>
-                      <button type="button" onClick={() => handleRunSingleSchedule(repo)} disabled={loading}>
+                      <button type="button" onClick={() => handleRunSingleSchedule(repo)} disabled={isBusy(`scheduleRun:${repo.id}`)}>
                         立即更新
                       </button>
                     </div>
@@ -900,13 +989,23 @@ function App() {
           <section className="panel">
             <div className="toolbar">
               <h2>更新历史</h2>
-              <button
-                type="button"
-                className="ghost-btn"
-                onClick={() => setHistorySectionOpen((v) => !v)}
-              >
-                {historySectionOpen ? "收起" : "展开"}
-              </button>
+              <div style={{ display: "flex", gap: "8px" }}>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={handleClearHistory}
+                  disabled={isBusy("historyClear") || !(scheduler.runHistory || []).length}
+                >
+                  清空日志
+                </button>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => setHistorySectionOpen((v) => !v)}
+                >
+                  {historySectionOpen ? "收起" : "展开"}
+                </button>
+              </div>
             </div>
             {historySectionOpen ? (
               <>
@@ -949,6 +1048,14 @@ function App() {
                           onClick={() => toggleHistoryExpand(key)}
                         >
                           {expandedHistoryKeys.includes(key) ? "收起详情" : "展开详情"}
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          onClick={() => handleDeleteHistoryRecord(record.startedAt)}
+                          disabled={isBusy(`historyDelete:${record.startedAt || ""}`)}
+                        >
+                          删除
                         </button>
                         {expandedHistoryKeys.includes(key) ? (
                           <ul className="history-detail-list">
@@ -1225,7 +1332,11 @@ function App() {
                 </label>
               </div>
               <div style={{ marginTop: "12px", display: "flex", gap: "8px" }}>
-                <button type="button" onClick={handleConfigSchedule} disabled={loading}>
+                <button
+                  type="button"
+                  onClick={handleConfigSchedule}
+                  disabled={isBusy(`scheduleSave:${scheduleModal.repo?.id || "none"}`)}
+                >
                   保存
                 </button>
                 <button type="button" className="ghost-btn" onClick={closeScheduleModal}>

@@ -10,6 +10,7 @@
     "dev:server": "nodemon --watch server --watch server.js --ext js,cjs,mjs --ignore data/** --ignore web/** --ignore docs/** server.js",
     "dev:web": "npm --prefix web run dev",
     "dev": "concurrently \"npm run dev:server\" \"npm run dev:web\"",
+    "dev:single": "npm run build:web && npm run dev:server",
     "build:web": "npm --prefix web run build",
     "start": "node server.js"
   },

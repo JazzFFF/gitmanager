@@ -54,5 +54,83 @@
     },
     "description": "fuzzDictsWeb Pentesting Fuzz 字典,一个就够了。log 不定期更新，使用前建议git pull一下，同步更新。分享字典建议直接提交PR 20210608:在rcePayloads字典下添加了一个Remote Code Execution ( Unix and Windows )中提到的所有Payload。20201202:在目录字典下更新了一个Se7en师傅给的admi",
     "tags": []
+  },
+  {
+    "id": "03ae881e-7ba5-41ae-824a-1a4330912d86",
+    "name": "dirsearch",
+    "localPath": "P:\\open_code\\dir\\dirsearch",
+    "remoteUrl": "https://github.com/maurosoria/dirsearch.git",
+    "language": "Python",
+    "addedAt": "2026-05-01T08:12:55.627Z",
+    "lastScannedAt": "2026-05-01T08:12:55.627Z",
+    "gitInfo": {
+      "currentBranch": "master",
+      "latestCommit": {
+        "hash": "20b42477b2fe22da29fa8ed9923ce7ce90620bde",
+        "message": "Merge pull request #1536 from maurosoria/codex/add-nuitka-version-of-workflows-917k1y",
+        "author": "Mauro Soria",
+        "date": "2026-02-20T01:47:56-03:00"
+      },
+      "branchCount": 49,
+      "totalCommits": 1
+    },
+    "sizeInfo": {
+      "totalSizeMB": 0.76,
+      "fileCount": 154
+    },
+    "readmeSummary": "<img src=\"static/logo.png#gh-light-mode-only\" alt=\"dirsearch logo (light)\" width=\"675px\"><img src=\"static/logo-dark.png#gh-dark-mode-only\" alt=\"dirsearch logo (dark)\" width=\"675px\">dirsearch - Web pat",
+    "hasReadme": true,
+    "licenseInfo": {
+      "hasLicense": false,
+      "licenseFile": null,
+      "licenseType": null,
+      "spdxId": null,
+      "canCommercialUse": false,
+      "canModify": false,
+      "canDistribute": false,
+      "canSublicense": false,
+      "mustOpenSource": false,
+      "riskLevel": "high",
+      "riskNote": "未找到 LICENSE 文件，默认保留所有权利，存在法律风险",
+      "licenseText": null
+    },
+    "projectInfo": {
+      "projectType": "Python 项目",
+      "framework": "未知",
+      "mainDeps": [
+        "pysocks==1.7.1",
+        "jinja2==3.1.6",
+        "defusedxml==0.7.1",
+        "pyopenssl==25.3.0",
+        "requests==2.32.5",
+        "requests-ntlm==1.3.0",
+        "colorama==0.4.6",
+        "ntlm-auth==1.5.0",
+        "beautifulsoup4==4.14.3",
+        "mysql-connector-python==9.5.0",
+        "psycopg[binary]==3.3.2",
+        "defusedcsv==3.0.0",
+        "requests-toolbelt==1.0.0",
+        "setuptools==80.9.0",
+        "httpx==0.28.1"
+      ],
+      "hasPackageJson": false,
+      "hasDockerfile": true,
+      "hasCI": true,
+      "entryFile": null
+    },
+    "activityInfo": {
+      "lastCommitDaysAgo": 70,
+      "commitFrequency": "不活跃",
+      "status": "inactive"
+    },
+    "description": "<img src=\"static/logo.png#gh-light-mode-only\" alt=\"dirsearch logo (light)\" width=\"675px\"><img src=\"static/logo-dark.png#gh-dark-mode-only\" alt=\"dirsearch logo (dark)\" width=\"675px\">dirsearch - Web pat",
+    "tags": [],
+    "schedule": {
+      "enabled": false,
+      "intervalMinutes": 60,
+      "lastRunAt": null,
+      "lastResult": null
+    }
   }
 ]
