@@ -27,12 +27,23 @@ function App() {
     description: "",
     mode: "sync",
   });
+  const [batchRemoteInput, setBatchRemoteInput] = useState("");
+  const [batchTargetPath, setBatchTargetPath] = useState("");
+  const [pullTasks, setPullTasks] = useState([]);
+  const [taskDetailModal, setTaskDetailModal] = useState({ open: false, task: null });
+  const [taskEditModal, setTaskEditModal] = useState({
+    open: false,
+    taskId: "",
+    targetPath: "",
+    mode: "sync",
+    description: "",
+  });
+  const [selectedPullTaskIds, setSelectedPullTaskIds] = useState([]);
   const [scheduler, setScheduler] = useState({
     autoPullEnabled: false,
     intervalMinutes: 60,
     lastRunAt: null,
     lastRunSummary: null,
-    runHistory: [],
   });
   const [keyword, setKeyword] = useState("");
   const [languageFilter, setLanguageFilter] = useState("");
@@ -42,13 +53,8 @@ function App() {
   const [busyMap, setBusyMap] = useState({});
   const [folderDialogBusy, setFolderDialogBusy] = useState(false);
   const folderDialogLockRef = useRef(false);
+  const taskPollTimersRef = useRef({});
   const [selectedIds, setSelectedIds] = useState([]);
-  const [expandedHistoryKeys, setExpandedHistoryKeys] = useState([]);
-  const [failOnlyHistoryKeys, setFailOnlyHistoryKeys] = useState([]);
-  const [historySectionOpen, setHistorySectionOpen] = useState(false);
-  const [historyKeyword, setHistoryKeyword] = useState("");
-  const [historyPage, setHistoryPage] = useState(1);
-  const [historyPageSize, setHistoryPageSize] = useState(5);
   const [sortConfig, setSortConfig] = useState({ key: "index", order: "asc" });
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
@@ -56,14 +62,13 @@ function App() {
     { key: "index", label: "序号", width: 70, sortable: true },
     { key: "select", label: "选择", width: 70, sortable: false },
     { key: "name", label: "仓库名", width: 180, sortable: true },
-    { key: "summary", label: "项目简介", width: 260, sortable: true },
-    { key: "techStack", label: "技术栈摘要", width: 240, sortable: true },
+    { key: "diskSize", label: "磁盘占用", width: 120, sortable: true },
     { key: "description", label: "备注", width: 180, sortable: true },
     { key: "license", label: "协议", width: 130, sortable: true },
-    { key: "risk", label: "风险", width: 90, sortable: true },
     { key: "branch", label: "分支", width: 120, sortable: true },
     { key: "language", label: "语言", width: 110, sortable: true },
-    { key: "framework", label: "框架", width: 110, sortable: true },
+    { key: "updateResult", label: "更新结果", width: 180, sortable: true },
+    { key: "updateTime", label: "更新时间", width: 180, sortable: true },
     { key: "schedule", label: "定时更新", width: 180, sortable: false },
     { key: "path", label: "路径", width: 260, sortable: true },
     { key: "actions", label: "操作", width: 280, sortable: false },
@@ -74,7 +79,14 @@ function App() {
     open: false,
     repo: null,
     enabled: false,
+    mode: "interval",
     intervalMinutes: 60,
+    timeOfDay: "09:00",
+    weekday: 0,
+    dayOfMonth: 1,
+    everyDays: 1,
+    onceAt: "",
+    startDate: "",
   });
   const [detailData, setDetailData] = useState({
     logs: [],
@@ -85,14 +97,15 @@ function App() {
   });
 
   async function request(url, options = {}) {
+    const { timeoutMs = 8000, ...fetchOptions } = options;
     let response;
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
       response = await fetch(url, {
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
-        ...options,
+        ...fetchOptions,
       });
     } catch (error) {
       if (error?.name === "AbortError") {
@@ -114,6 +127,14 @@ function App() {
       throw new Error(data.message || "请求失败");
     }
     return data.data;
+  }
+
+  function resolvePickedPath(data) {
+    if (!data) return "";
+    if (typeof data.path === "string") return data.path.trim();
+    if (typeof data.selectedPath === "string") return data.selectedPath.trim();
+    if (typeof data === "string") return data.trim();
+    return "";
   }
 
   function isBusy(key) {
@@ -193,9 +214,13 @@ function App() {
     setFolderDialogBusy(true);
     setMessage("正在打开系统目录选择窗口...");
     try {
-      const data = await runWithBusy("pickLocalFolder", () => request("/api/system/select-folder"));
-      setFormData((prev) => ({ ...prev, localPath: data.path }));
-      setMessage("已选择文件夹");
+      const data = await runWithBusy("pickLocalFolder", () =>
+        request("/api/system/select-folder", { timeoutMs: 120000 }),
+      );
+      const pickedPath = resolvePickedPath(data);
+      if (!pickedPath) throw new Error("未获取到有效路径，请重试");
+      setFormData((prev) => ({ ...prev, localPath: pickedPath }));
+      setMessage(`已选择文件夹：${pickedPath}`);
     } catch (error) {
       setMessage(error.message);
     } finally {
@@ -242,15 +267,299 @@ function App() {
     }
   }
 
+  function upsertPullTask(task) {
+    setPullTasks((prev) => {
+      const idx = prev.findIndex((item) => item.taskId === task.taskId);
+      if (idx < 0) return [task, ...prev];
+      const next = [...prev];
+      next[idx] = task;
+      return next;
+    });
+  }
+
+  function removePullTasks(taskIds) {
+    const idSet = new Set(taskIds);
+    setPullTasks((prev) => prev.filter((task) => !idSet.has(task.taskId)));
+    setSelectedPullTaskIds((prev) => prev.filter((id) => !idSet.has(id)));
+    setTaskDetailModal((prev) =>
+      prev?.task?.taskId && idSet.has(prev.task.taskId) ? { open: false, task: null } : prev,
+    );
+  }
+
+  function stopTaskPolling(taskId) {
+    const timer = taskPollTimersRef.current[taskId];
+    if (timer) {
+      clearInterval(timer);
+      delete taskPollTimersRef.current[taskId];
+    }
+  }
+
+  async function fetchTaskDetail(taskId) {
+    try {
+      const task = await request(`/api/remote/batch-sync/${taskId}`);
+      upsertPullTask(task);
+      if (task.status === "finished" || task.status === "failed") {
+        stopTaskPolling(taskId);
+        await loadRepositories();
+      }
+    } catch (error) {
+      stopTaskPolling(taskId);
+      setMessage(error.message);
+    }
+  }
+
+  async function loadPullTasks() {
+    try {
+      const tasks = await request("/api/remote/batch-sync/list");
+      setPullTasks(Array.isArray(tasks) ? tasks : []);
+      (Array.isArray(tasks) ? tasks : []).forEach((task) => {
+        if (task?.taskId && task.status === "running" && !taskPollTimersRef.current[task.taskId]) {
+          const timer = setInterval(() => {
+            fetchTaskDetail(task.taskId);
+          }, 2000);
+          taskPollTimersRef.current[task.taskId] = timer;
+        }
+      });
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
+  async function handleStartBatchRemoteSync() {
+    const remoteUrls = batchRemoteInput
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (!remoteUrls.length) {
+      setMessage("请至少输入一个仓库地址（每行一个）");
+      return;
+    }
+    try {
+      const created = await runWithBusy("batchRemoteSyncCreate", () =>
+        request("/api/remote/batch-sync", {
+          method: "POST",
+          body: JSON.stringify({
+            remoteUrls,
+            targetPath: batchTargetPath || remoteForm.targetPath,
+            mode: remoteForm.mode,
+            description: remoteForm.description,
+          }),
+          timeoutMs: 20000,
+        }),
+      );
+      const taskId = created?.taskId;
+      if (!taskId) throw new Error("任务创建失败");
+      setMessage(`批量拉取任务已创建，共 ${remoteUrls.length} 个仓库`);
+      setBatchRemoteInput("");
+      await fetchTaskDetail(taskId);
+      const timer = setInterval(() => {
+        fetchTaskDetail(taskId);
+      }, 2000);
+      taskPollTimersRef.current[taskId] = timer;
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
+  async function handleCancelPullTask(taskId) {
+    try {
+      await request(`/api/remote/batch-sync/${taskId}/cancel`, { method: "POST" });
+      setMessage("已请求取消任务");
+      await fetchTaskDetail(taskId);
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
+  async function handlePickBatchFolder() {
+    if (folderDialogLockRef.current) return;
+    folderDialogLockRef.current = true;
+    setFolderDialogBusy(true);
+    setMessage("正在打开系统目录选择窗口...");
+    try {
+      const data = await runWithBusy("pickBatchFolder", () =>
+        request("/api/system/select-folder", { timeoutMs: 120000 }),
+      );
+      const pickedPath = resolvePickedPath(data);
+      if (!pickedPath) throw new Error("未获取到有效路径，请重试");
+      setBatchTargetPath(pickedPath);
+      setMessage(`已选择文件夹：${pickedPath}`);
+    } catch (error) {
+      setMessage(error.message);
+    } finally {
+      folderDialogLockRef.current = false;
+      setFolderDialogBusy(false);
+    }
+  }
+
+  function toggleSelectPullTask(taskId) {
+    setSelectedPullTaskIds((prev) =>
+      prev.includes(taskId) ? prev.filter((id) => id !== taskId) : [...prev, taskId],
+    );
+  }
+
+  async function handleDeletePullTask(task) {
+    const confirmed = window.confirm(`确认删除任务 ${task.taskId.slice(0, 8)} 吗？`);
+    if (!confirmed) return;
+    try {
+      await request(`/api/remote/batch-sync/${task.taskId}/delete`, { method: "DELETE" });
+      removePullTasks([task.taskId]);
+      setMessage("任务已删除");
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
+  async function handleDeleteSelectedPullTasks() {
+    if (!selectedPullTaskIds.length) {
+      setMessage("请先选择任务");
+      return;
+    }
+    const confirmed = window.confirm(`确认批量删除 ${selectedPullTaskIds.length} 个任务吗？`);
+    if (!confirmed) return;
+    try {
+      const data = await request("/api/remote/batch-sync/delete", {
+        method: "DELETE",
+        body: JSON.stringify({ taskIds: selectedPullTaskIds }),
+      });
+      const deleted = data?.deleted || [];
+      removePullTasks(deleted);
+      const skipped = data?.skipped || [];
+      if (skipped.length) {
+        setMessage(`已删除 ${deleted.length} 个，${skipped.length} 个未删除（可能运行中）`);
+      } else {
+        setMessage(`已删除 ${deleted.length} 个任务`);
+      }
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
+  async function handleRetryFailedTask(task) {
+    try {
+      const remoteUrls = (task.items || [])
+        .filter((item) => item.status === "failed")
+        .map((item) => item.remoteUrl)
+        .filter(Boolean);
+      if (!remoteUrls.length) {
+        setMessage("该任务没有失败项可重试");
+        return;
+      }
+      const created = await request(`/api/remote/batch-sync/${task.taskId}/retry-failed`, {
+        method: "POST",
+        body: JSON.stringify({
+          remoteUrls,
+          targetPath: batchTargetPath || remoteForm.targetPath,
+          mode: remoteForm.mode,
+          description: remoteForm.description,
+        }),
+      });
+      const taskId = created?.taskId;
+      if (taskId) {
+        stopTaskPolling(taskId);
+        await fetchTaskDetail(taskId);
+        const timer = setInterval(() => {
+          fetchTaskDetail(taskId);
+        }, 2000);
+        taskPollTimersRef.current[taskId] = timer;
+      }
+      setMessage("失败项已在原任务中重试");
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
+  function openTaskDetail(task) {
+    setTaskDetailModal({ open: true, task });
+  }
+
+  function closeTaskDetail() {
+    setTaskDetailModal({ open: false, task: null });
+  }
+
+  function openTaskEdit(task) {
+    setTaskEditModal({
+      open: true,
+      taskId: task.taskId,
+      targetPath: task.targetPath || "",
+      mode: task.mode || "sync",
+      description: task.description || "",
+    });
+  }
+
+  function closeTaskEdit() {
+    setTaskEditModal({
+      open: false,
+      taskId: "",
+      targetPath: "",
+      mode: "sync",
+      description: "",
+    });
+  }
+
+  function getTaskRepoSummary(task) {
+    const urls = (task?.items || []).map((item) => item.remoteUrl).filter(Boolean);
+    if (!urls.length) return "暂无";
+    if (urls.length === 1) return urls[0];
+    return `${urls[0]} 等 ${urls.length} 个`;
+  }
+
+  async function handlePickTaskEditFolder() {
+    if (folderDialogLockRef.current) return;
+    folderDialogLockRef.current = true;
+    setFolderDialogBusy(true);
+    setMessage("正在打开系统目录选择窗口...");
+    try {
+      const data = await runWithBusy("pickTaskEditFolder", () =>
+        request("/api/system/select-folder", { timeoutMs: 120000 }),
+      );
+      const pickedPath = resolvePickedPath(data);
+      if (!pickedPath) throw new Error("未获取到有效路径，请重试");
+      setTaskEditModal((prev) => ({ ...prev, targetPath: pickedPath }));
+      setMessage(`已选择文件夹：${pickedPath}`);
+    } catch (error) {
+      setMessage(error.message);
+    } finally {
+      folderDialogLockRef.current = false;
+      setFolderDialogBusy(false);
+    }
+  }
+
+  async function handleSaveTaskEdit() {
+    if (!taskEditModal.taskId) return;
+    try {
+      await request(`/api/remote/batch-sync/${taskEditModal.taskId}/edit`, {
+        method: "POST",
+        body: JSON.stringify({
+          targetPath: taskEditModal.targetPath,
+          mode: taskEditModal.mode,
+          description: taskEditModal.description,
+        }),
+      });
+      await loadPullTasks();
+      if (taskDetailModal.open && taskDetailModal.task?.taskId === taskEditModal.taskId) {
+        await fetchTaskDetail(taskEditModal.taskId);
+      }
+      closeTaskEdit();
+      setMessage("任务配置已更新");
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
   async function handlePickFolder() {
     if (folderDialogLockRef.current) return;
     folderDialogLockRef.current = true;
     setFolderDialogBusy(true);
     setMessage("正在打开系统目录选择窗口...");
     try {
-      const data = await runWithBusy("pickRemoteFolder", () => request("/api/system/select-folder"));
-      setRemoteForm((prev) => ({ ...prev, targetPath: data.path }));
-      setMessage("已选择文件夹");
+      const data = await runWithBusy("pickRemoteFolder", () =>
+        request("/api/system/select-folder", { timeoutMs: 120000 }),
+      );
+      const pickedPath = resolvePickedPath(data);
+      if (!pickedPath) throw new Error("未获取到有效路径，请重试");
+      setRemoteForm((prev) => ({ ...prev, targetPath: pickedPath }));
+      setMessage(`已选择文件夹：${pickedPath}`);
     } catch (error) {
       setMessage(error.message);
     } finally {
@@ -288,36 +597,6 @@ function App() {
       setMessage(error.message);
     } finally {
       setLoading(false);
-    }
-  }
-
-  async function handleDeleteHistoryRecord(startedAt) {
-    if (!startedAt) return;
-    const confirmed = window.confirm("确认删除这条更新历史记录？");
-    if (!confirmed) return;
-    try {
-      await runWithBusy(`historyDelete:${startedAt}`, () =>
-        request(`/api/scheduler/history/${encodeURIComponent(startedAt)}`, { method: "DELETE" }),
-      );
-      setMessage("历史记录已删除");
-      await loadScheduler();
-    } catch (error) {
-      setMessage(error.message);
-    }
-  }
-
-  async function handleClearHistory() {
-    const confirmed = window.confirm("确认清空全部更新历史记录？该操作不可恢复。");
-    if (!confirmed) return;
-    try {
-      await runWithBusy("historyClear", () => request("/api/scheduler/history", { method: "DELETE" }));
-      setExpandedHistoryKeys([]);
-      setFailOnlyHistoryKeys([]);
-      setHistoryPage(1);
-      setMessage("更新历史已清空");
-      await loadScheduler();
-    } catch (error) {
-      setMessage(error.message);
     }
   }
 
@@ -361,6 +640,32 @@ function App() {
     }
   }
 
+  async function handleRefreshAllStatus() {
+    if (!repositories.length) {
+      setMessage("暂无仓库可刷新");
+      return;
+    }
+    const ids = repositories.map((repo) => repo.id).filter(Boolean);
+    if (!ids.length) {
+      setMessage("未找到可刷新的仓库");
+      return;
+    }
+    try {
+      await runWithBusy("refreshAllStatus", () =>
+        request("/api/repositories/batch/scan", {
+          method: "POST",
+          body: JSON.stringify({ ids }),
+          timeoutMs: 180000,
+        }),
+      );
+      setMessage(`状态已刷新，共 ${ids.length} 个仓库`);
+      await loadRepositories();
+      await loadScheduler();
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
   async function copyText(text) {
     if (!text) return;
     try {
@@ -368,6 +673,19 @@ function App() {
       setMessage("Git 地址已复制");
     } catch (error) {
       setMessage("复制失败，请手动复制");
+    }
+  }
+
+  async function handleOpenPath(localPath) {
+    if (!localPath) return;
+    try {
+      await request("/api/system/open-folder", {
+        method: "POST",
+        body: JSON.stringify({ path: localPath }),
+      });
+      setMessage(`已打开文件夹：${localPath}`);
+    } catch (error) {
+      setMessage(error.message);
     }
   }
 
@@ -396,20 +714,35 @@ function App() {
   }
 
   function openScheduleModal(repo) {
-    if (!repo.remoteUrl) {
-      setMessage("该仓库没有远程地址，无法配置定时更新");
-      return;
-    }
     setScheduleModal({
       open: true,
       repo,
       enabled: Boolean(repo.schedule?.enabled),
+      mode: repo.schedule?.mode || "interval",
       intervalMinutes: Number(repo.schedule?.intervalMinutes || 60),
+      timeOfDay: repo.schedule?.timeOfDay || "09:00",
+      weekday: Number(repo.schedule?.weekday ?? 0),
+      dayOfMonth: Number(repo.schedule?.dayOfMonth || 1),
+      everyDays: Number(repo.schedule?.everyDays || 1),
+      onceAt: repo.schedule?.onceAt ? String(repo.schedule.onceAt).slice(0, 16) : "",
+      startDate: repo.schedule?.startDate ? String(repo.schedule.startDate).slice(0, 10) : "",
     });
   }
 
   function closeScheduleModal() {
-    setScheduleModal({ open: false, repo: null, enabled: false, intervalMinutes: 60 });
+    setScheduleModal({
+      open: false,
+      repo: null,
+      enabled: false,
+      mode: "interval",
+      intervalMinutes: 60,
+      timeOfDay: "09:00",
+      weekday: 0,
+      dayOfMonth: 1,
+      everyDays: 1,
+      onceAt: "",
+      startDate: "",
+    });
   }
 
   async function handleConfigSchedule() {
@@ -417,11 +750,30 @@ function App() {
     if (!repo) return;
     const enabled = Boolean(scheduleModal.enabled);
     const intervalMinutes = Math.max(Number(scheduleModal.intervalMinutes || 60), 1);
+    const mode = scheduleModal.mode || "interval";
+    const timeOfDay = scheduleModal.timeOfDay || "09:00";
+    const weekday = Math.min(Math.max(Number(scheduleModal.weekday || 0), 0), 6);
+    const dayOfMonth = Math.min(Math.max(Number(scheduleModal.dayOfMonth || 1), 1), 31);
+    const everyDays = Math.max(Number(scheduleModal.everyDays || 1), 1);
+    const onceAt = scheduleModal.onceAt ? new Date(scheduleModal.onceAt).toISOString() : null;
+    const startDate = scheduleModal.startDate
+      ? new Date(`${scheduleModal.startDate}T00:00:00`).toISOString()
+      : null;
     try {
       await runWithBusy(`scheduleSave:${repo.id}`, () =>
         request(`/api/repositories/${repo.id}/schedule`, {
           method: "POST",
-          body: JSON.stringify({ enabled, intervalMinutes }),
+          body: JSON.stringify({
+            enabled,
+            mode,
+            intervalMinutes,
+            timeOfDay,
+            weekday,
+            dayOfMonth,
+            everyDays,
+            onceAt,
+            startDate,
+          }),
         }),
       );
       setMessage(enabled ? "定时更新已启用" : "定时更新已关闭");
@@ -433,13 +785,13 @@ function App() {
   }
 
   async function handleRunSingleSchedule(repo) {
-    if (!repo.remoteUrl) {
-      setMessage("该仓库没有远程地址，无法配置定时更新");
-      return;
-    }
     try {
+      setMessage(`正在更新：${repo.name}`);
       await runWithBusy(`scheduleRun:${repo.id}`, () =>
-        request(`/api/repositories/${repo.id}/schedule/run`, { method: "POST" }),
+        request(`/api/repositories/${repo.id}/schedule/run`, {
+          method: "POST",
+          timeoutMs: 120000,
+        }),
       );
       setMessage("已执行该仓库更新");
       await loadRepositories();
@@ -464,18 +816,56 @@ function App() {
 
   function getSortValue(repo, key) {
     if (key === "name") return repo.name || "";
+    if (key === "diskSize") return Number(repo.sizeInfo?.totalSizeMB || 0);
     if (key === "description") return repo.description || "";
-    if (key === "summary") return repo.readmeSummary || "";
-    if (key === "techStack") {
-      return `${repo.projectInfo?.projectType || ""} ${repo.projectInfo?.framework || ""}`.trim();
-    }
     if (key === "license") return repo.licenseInfo?.licenseType || "";
-    if (key === "risk") return repo.licenseInfo?.riskLevel || "";
     if (key === "branch") return repo.gitInfo?.currentBranch || "";
     if (key === "language") return repo.language || "";
-    if (key === "framework") return repo.projectInfo?.framework || "";
+    if (key === "updateResult") {
+      if (repo.schedule?.lastResult?.success === true) return "成功";
+      if (repo.schedule?.lastResult?.success === false) return `失败 ${repo.schedule?.lastResult?.message || ""}`.trim();
+      return "未更新";
+    }
+    if (key === "updateTime") return repo.schedule?.lastRunAt || repo.lastScannedAt || "";
     if (key === "path") return repo.localPath || "";
     return "";
+  }
+
+  function renderScheduleText(schedule) {
+    if (!schedule?.enabled) return "未启用";
+    const mode = schedule?.mode || "interval";
+    if (mode === "interval") return `每 ${schedule?.intervalMinutes || 60} 分钟`;
+    if (mode === "daily") return `每天 ${schedule?.timeOfDay || "09:00"}`;
+    if (mode === "weekly") {
+      const weekNames = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+      return `每周 ${weekNames[Number(schedule?.weekday || 0)]} ${schedule?.timeOfDay || "09:00"}`;
+    }
+    if (mode === "monthly") return `每月 ${schedule?.dayOfMonth || 1} 日 ${schedule?.timeOfDay || "09:00"}`;
+    if (mode === "every_days") return `每 ${schedule?.everyDays || 1} 天 ${schedule?.timeOfDay || "09:00"}`;
+    if (mode === "once") return schedule?.onceAt ? `指定时间 ${new Date(schedule.onceAt).toLocaleString()}` : "指定时间";
+    return "未启用";
+  }
+
+  function getScheduleModeInfo(mode) {
+    if (mode === "interval") return { icon: "⏱️", label: "按分钟间隔执行，适合高频同步" };
+    if (mode === "daily") return { icon: "📅", label: "每天固定时间执行一次" };
+    if (mode === "weekly") return { icon: "🗓️", label: "每周指定星期与时间执行" };
+    if (mode === "monthly") return { icon: "🗓️", label: "每月指定日期与时间执行" };
+    if (mode === "every_days") return { icon: "🔁", label: "以起始日期为基准，每 N 天执行" };
+    if (mode === "once") return { icon: "🎯", label: "只在指定时间执行一次" };
+    return { icon: "⚙️", label: "请先选择更新策略" };
+  }
+
+  function getScheduleModeMeta(schedule) {
+    if (!schedule?.enabled) return { label: "未启用", className: "schedule-tag-disabled" };
+    const mode = schedule?.mode || "interval";
+    if (mode === "interval") return { label: "间隔", className: "schedule-tag-interval" };
+    if (mode === "daily") return { label: "每天", className: "schedule-tag-daily" };
+    if (mode === "weekly") return { label: "每周", className: "schedule-tag-weekly" };
+    if (mode === "monthly") return { label: "每月", className: "schedule-tag-monthly" };
+    if (mode === "every_days") return { label: "每N天", className: "schedule-tag-every-days" };
+    if (mode === "once") return { label: "一次", className: "schedule-tag-once" };
+    return { label: "未启用", className: "schedule-tag-disabled" };
   }
 
   function startResize(columnKey, event) {
@@ -505,18 +895,6 @@ function App() {
 
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
-  }
-
-  function toggleHistoryExpand(key) {
-    setExpandedHistoryKeys((prev) =>
-      prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key],
-    );
-  }
-
-  function toggleHistoryFailOnly(key) {
-    setFailOnlyHistoryKeys((prev) =>
-      prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key],
-    );
   }
 
   async function loadDetail(repo, tab = activeTab) {
@@ -610,16 +988,40 @@ function App() {
   useEffect(() => {
     loadRepositories();
     loadScheduler();
+    loadPullTasks();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    return () => {
+      Object.values(taskPollTimersRef.current).forEach((timer) => clearInterval(timer));
+      taskPollTimersRef.current = {};
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!taskDetailModal.open || !taskDetailModal.task?.taskId) return;
+    const latest = pullTasks.find((task) => task.taskId === taskDetailModal.task.taskId);
+    if (latest) {
+      setTaskDetailModal((prev) => ({ ...prev, task: latest }));
+    }
+  }, [pullTasks, taskDetailModal.open, taskDetailModal.task?.taskId]);
 
   const repositoryCountText = useMemo(() => `共 ${repositories.length} 个仓库`, [repositories]);
   const sortedRepositories = useMemo(() => {
     const list = [...repositories];
     if (!sortConfig?.key || sortConfig.key === "index") return list;
     list.sort((a, b) => {
-      const av = String(getSortValue(a, sortConfig.key)).toLowerCase();
-      const bv = String(getSortValue(b, sortConfig.key)).toLowerCase();
+      const rawA = getSortValue(a, sortConfig.key);
+      const rawB = getSortValue(b, sortConfig.key);
+      const bothNumber = typeof rawA === "number" && typeof rawB === "number";
+      if (bothNumber) {
+        if (rawA < rawB) return sortConfig.order === "asc" ? -1 : 1;
+        if (rawA > rawB) return sortConfig.order === "asc" ? 1 : -1;
+        return 0;
+      }
+      const av = String(rawA).toLowerCase();
+      const bv = String(rawB).toLowerCase();
       if (av < bv) return sortConfig.order === "asc" ? -1 : 1;
       if (av > bv) return sortConfig.order === "asc" ? 1 : -1;
       return 0;
@@ -631,25 +1033,6 @@ function App() {
     const start = (currentPage - 1) * pageSize;
     return sortedRepositories.slice(start, start + pageSize);
   }, [sortedRepositories, currentPage, pageSize]);
-  const filteredHistory = useMemo(() => {
-    const list = scheduler.runHistory || [];
-    const keyword = historyKeyword.trim().toLowerCase();
-    if (!keyword) return list;
-    return list.filter((record) => {
-      const base = `${record.startedAt || ""} ${record.status || ""}`.toLowerCase();
-      const inBase = base.includes(keyword);
-      const inResults = (record.results || []).some((item) =>
-        `${item.name || ""} ${item.message || ""}`.toLowerCase().includes(keyword),
-      );
-      return inBase || inResults;
-    });
-  }, [scheduler.runHistory, historyKeyword]);
-  const historyTotalPages = Math.max(Math.ceil(filteredHistory.length / historyPageSize), 1);
-  const pagedHistory = useMemo(() => {
-    const start = (historyPage - 1) * historyPageSize;
-    return filteredHistory.slice(start, start + historyPageSize);
-  }, [filteredHistory, historyPage, historyPageSize]);
-
   return (
     <div className="page">
       <header className="header">
@@ -676,13 +1059,14 @@ function App() {
         <>
           <section className="panel">
         <h2>添加仓库</h2>
-        <form onSubmit={handleSubmit} className="form">
+        <form onSubmit={handleSubmit} className="form form-grid-3">
           <input
             value={formData.localPath}
             onChange={(event) =>
               setFormData((prev) => ({ ...prev, localPath: event.target.value }))
             }
             placeholder="本地仓库路径（例如：D:/code/react）"
+            className="field-span-2"
           />
           <button type="button" onClick={handlePickLocalFolder} disabled={folderDialogBusy || isBusy("pickLocalFolder")}>
             选择文件夹
@@ -693,6 +1077,7 @@ function App() {
               setFormData((prev) => ({ ...prev, description: event.target.value }))
             }
             placeholder="备注（可选，不填则自动提取项目说明）"
+            className="field-span-2"
           />
           <button type="submit" disabled={isBusy("addRepo")}>
             {isBusy("addRepo") ? "处理中..." : "添加并扫描"}
@@ -702,13 +1087,14 @@ function App() {
 
           <section className="panel">
             <h2>互联网仓库</h2>
-            <form onSubmit={handleRemoteSync} className="form remote-form">
+            <form onSubmit={handleRemoteSync} className="form remote-form remote-form-grid">
               <input
                 value={remoteForm.remoteUrl}
                 onChange={(event) =>
                   setRemoteForm((prev) => ({ ...prev, remoteUrl: event.target.value }))
                 }
                 placeholder="远程仓库地址（例如：https://github.com/user/repo.git）"
+                className="field-span-2"
               />
               <input
                 value={remoteForm.targetPath}
@@ -716,6 +1102,7 @@ function App() {
                   setRemoteForm((prev) => ({ ...prev, targetPath: event.target.value }))
                 }
                 placeholder="本地目标路径（sync/clone-only 新仓库时必填）"
+                className="field-span-2"
               />
               <button type="button" onClick={handlePickFolder} disabled={folderDialogBusy || isBusy("pickRemoteFolder")}>
                 选择文件夹
@@ -733,6 +1120,7 @@ function App() {
                   setRemoteForm((prev) => ({ ...prev, description: event.target.value }))
                 }
                 placeholder="备注（可选，不填则自动提取项目说明）"
+                className="field-span-2"
               />
               <select
                 value={remoteForm.mode}
@@ -748,41 +1136,166 @@ function App() {
                 摘取/更新项目
               </button>
             </form>
-            <div className="scheduler-row">
-              <label className="checkbox-line">
+            <div className="batch-sync-panel">
+              <h3>批量拉取任务</h3>
+              <div className="batch-path-row">
                 <input
-                  type="checkbox"
-                  checked={scheduler.autoPullEnabled}
-                  onChange={(event) => {
-                    const next = { ...scheduler, autoPullEnabled: event.target.checked };
-                    setScheduler(next);
-                    saveScheduler(next);
-                  }}
+                  value={batchTargetPath}
+                  onChange={(event) => setBatchTargetPath(event.target.value)}
+                  placeholder="批量任务目标路径（可选，不填则使用上方本地目标路径）"
                 />
-                开启定时拉取更新
-              </label>
-              <label>
-                间隔(分钟)
-                <input
-                  className="interval-input"
-                  type="number"
-                  min="1"
-                  value={scheduler.intervalMinutes}
-                  onChange={(event) =>
-                    setScheduler((prev) => ({
-                      ...prev,
-                      intervalMinutes: Number(event.target.value || 1),
-                    }))
-                  }
-                  onBlur={() => saveScheduler(scheduler)}
-                />
-              </label>
-              <button type="button" onClick={runSchedulerNow} disabled={loading}>
-                立即更新一次
-              </button>
-              <span className="muted">
+                <button
+                  type="button"
+                  onClick={handlePickBatchFolder}
+                  disabled={folderDialogBusy || isBusy("pickBatchFolder")}
+                >
+                  选择文件夹
+                </button>
+              </div>
+              <textarea
+                className="batch-urls-input"
+                value={batchRemoteInput}
+                onChange={(event) => setBatchRemoteInput(event.target.value)}
+                placeholder={"每行一个仓库地址，例如：\nhttps://github.com/user/repo-a.git\nhttps://github.com/user/repo-b.git"}
+              />
+              <div className="batch-sync-actions">
+                <button
+                  type="button"
+                  onClick={handleStartBatchRemoteSync}
+                  disabled={isBusy("batchRemoteSyncCreate")}
+                >
+                  {isBusy("batchRemoteSyncCreate") ? "创建任务中..." : "开始批量拉取"}
+                </button>
+                <button type="button" className="ghost-btn" onClick={loadPullTasks}>
+                  刷新任务列表
+                </button>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={handleDeleteSelectedPullTasks}
+                  disabled={!selectedPullTaskIds.length}
+                >
+                  批量删除任务
+                </button>
+                <span className="muted">将按任务并发执行，互不影响</span>
+              </div>
+              {pullTasks.length ? (
+                <div className="table-wrap">
+                  <table className="repo-table">
+                    <thead>
+                      <tr>
+                        <th style={{ width: "56px" }}>选择</th>
+                        <th style={{ width: "360px" }}>仓库地址</th>
+                        <th style={{ width: "260px" }}>文件夹路径</th>
+                        <th style={{ width: "90px" }}>状态</th>
+                        <th style={{ width: "220px" }}>进度</th>
+                        <th style={{ width: "170px" }}>成功/失败</th>
+                        <th style={{ width: "180px" }}>开始时间</th>
+                        <th style={{ width: "180px" }}>结束时间</th>
+                        <th style={{ width: "280px" }}>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pullTasks.map((task) => (
+                        <tr key={task.taskId}>
+                          <td>
+                            <input
+                              type="checkbox"
+                              checked={selectedPullTaskIds.includes(task.taskId)}
+                              onChange={() => toggleSelectPullTask(task.taskId)}
+                            />
+                          </td>
+                          <td className="truncate-cell" title={getTaskRepoSummary(task)}>{getTaskRepoSummary(task)}</td>
+                          <td className="truncate-cell" title={task.targetPath || "未指定"}>
+                            {task.targetPath || "未指定"}
+                          </td>
+                          <td className={task.status === "finished" ? "risk-low" : task.status === "cancelled" ? "risk-medium" : "muted"}>
+                            {task.status === "finished" ? "已完成" : task.status === "cancelled" ? "已取消" : "进行中"}
+                          </td>
+                          <td>
+                            <div className="muted">{task.completed}/{task.total}（{task.progress || 0}%）</div>
+                            <div className="bar-bg">
+                              <div className="bar-fill" style={{ width: `${task.progress || 0}%` }} />
+                            </div>
+                          </td>
+                          <td>
+                            <span className="risk-low">成功 {task.successCount}</span>
+                            {" / "}
+                            <span className="risk-high">失败 {task.failCount}</span>
+                          </td>
+                          <td>{task.startedAt ? new Date(task.startedAt).toLocaleString() : "暂无"}</td>
+                          <td>{task.endedAt ? new Date(task.endedAt).toLocaleString() : "进行中"}</td>
+                          <td>
+                            <div className="action-cell">
+                              <button type="button" className="ghost-btn" onClick={() => openTaskDetail(task)}>
+                                查看详情
+                              </button>
+                              <button type="button" className="ghost-btn" onClick={() => openTaskEdit(task)}>
+                                编辑
+                              </button>
+                              {task.status === "running" ? (
+                                <button type="button" className="ghost-btn" onClick={() => handleCancelPullTask(task.taskId)}>
+                                  取消任务
+                                </button>
+                              ) : null}
+                              {Number(task.failCount || 0) > 0 ? (
+                                <button type="button" className="ghost-btn" onClick={() => handleRetryFailedTask(task)}>
+                                  重试失败项
+                                </button>
+                              ) : null}
+                              {task.status !== "running" ? (
+                                <button type="button" className="ghost-btn" onClick={() => handleDeletePullTask(task)}>
+                                  删除任务
+                                </button>
+                              ) : null}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+            </div>
+            <div className="scheduler-card">
+              <div className="scheduler-grid">
+                <label className="checkbox-line scheduler-switch">
+                  <input
+                    type="checkbox"
+                    checked={scheduler.autoPullEnabled}
+                    onChange={(event) => {
+                      const next = { ...scheduler, autoPullEnabled: event.target.checked };
+                      setScheduler(next);
+                      saveScheduler(next);
+                    }}
+                  />
+                  开启定时拉取更新
+                </label>
+                <label className="inline-field scheduler-interval">
+                  间隔(分钟)
+                  <input
+                    className="interval-input"
+                    type="number"
+                    min="1"
+                    value={scheduler.intervalMinutes}
+                    onChange={(event) =>
+                      setScheduler((prev) => ({
+                        ...prev,
+                        intervalMinutes: Number(event.target.value || 1),
+                      }))
+                    }
+                    onBlur={() => saveScheduler(scheduler)}
+                  />
+                </label>
+                <div className="scheduler-action">
+                  <button type="button" onClick={runSchedulerNow} disabled={loading}>
+                    立即更新一次
+                  </button>
+                </div>
+              </div>
+              <div className="muted">
                 上次更新：{scheduler.lastRunAt ? new Date(scheduler.lastRunAt).toLocaleString() : "暂无"}
-              </span>
+              </div>
             </div>
             {scheduler.lastRunSummary ? (
               <div className="stats-card">
@@ -822,6 +1335,13 @@ function App() {
             />
             <button type="button" onClick={loadRepositories}>
               搜索
+            </button>
+            <button
+              type="button"
+              onClick={handleRefreshAllStatus}
+              disabled={isBusy("refreshAllStatus") || !repositories.length}
+            >
+              {isBusy("refreshAllStatus") ? "刷新中..." : "刷新状态"}
             </button>
             <select value={languageFilter} onChange={(e) => setLanguageFilter(e.target.value)}>
               <option value="">全部语言</option>
@@ -891,49 +1411,62 @@ function App() {
                     />
                   </td>
                   <td>{repo.name}</td>
-                  <td className="summary-cell truncate-cell" title={repo.readmeSummary || "暂无简介"}>
-                    {repo.readmeSummary || "暂无简介"}
-                  </td>
-                  <td className="summary-cell">
-                    <div>{repo.projectInfo?.projectType || "未知"} / {repo.projectInfo?.framework || "未知"}</div>
-                    <div className="muted">
-                      {(repo.projectInfo?.mainDeps || []).slice(0, 4).join(", ") || "无核心依赖信息"}
-                    </div>
-                  </td>
+                  <td>{Number(repo.sizeInfo?.totalSizeMB || 0)} MB</td>
                   <td className="truncate-cell" title={repo.description || "暂无备注"}>
                     {repo.description || "暂无备注"}
                   </td>
                   <td>{repo.licenseInfo?.licenseType || "无许可证"}</td>
-                  <td>
-                    <span className={`risk-${repo.licenseInfo?.riskLevel || "high"}`}>
-                      {repo.licenseInfo?.riskLevel || "high"}
-                    </span>
-                  </td>
                   <td>{repo.gitInfo?.currentBranch || "unknown"}</td>
                   <td>{repo.language || "未知"}</td>
-                  <td>{repo.projectInfo?.framework || "未知"}</td>
                   <td>
-                    {repo.remoteUrl ? (
-                      <>
-                        <div>{repo.schedule?.enabled ? "已启用" : "未启用"}</div>
-                        <div className="muted">
-                          {repo.schedule?.enabled
-                            ? `${repo.schedule?.intervalMinutes || 60} 分钟/次`
-                            : "不自动更新"}
-                        </div>
-                      </>
-                    ) : (
-                      <span className="muted">无远程</span>
-                    )}
+                    {(() => {
+                      if (!repo.schedule?.lastResult) return <span className="muted">未更新</span>;
+                      const fullText = repo.schedule.lastResult.success
+                        ? "成功"
+                        : `失败：${repo.schedule?.lastResult?.message || "未知错误"}`;
+                      return (
+                        <span
+                          className={`truncate-cell ${repo.schedule.lastResult.success ? "risk-low" : "risk-high"}`}
+                          title={fullText}
+                        >
+                          {fullText}
+                        </span>
+                      );
+                    })()}
                   </td>
-                  <td className="path-cell">{repo.localPath}</td>
+                  <td>
+                    {repo.schedule?.lastRunAt
+                      ? new Date(repo.schedule.lastRunAt).toLocaleString()
+                      : repo.lastScannedAt
+                        ? new Date(repo.lastScannedAt).toLocaleString()
+                        : "暂无"}
+                  </td>
+                  <td>
+                    <>
+                      {(() => {
+                        const modeMeta = getScheduleModeMeta(repo.schedule);
+                        return <div className={`schedule-tag ${modeMeta.className}`}>{modeMeta.label}</div>;
+                      })()}
+                      <div className="muted">{renderScheduleText(repo.schedule)}</div>
+                    </>
+                  </td>
+                  <td className="path-cell">
+                    <button
+                      type="button"
+                      className="path-link-btn"
+                      title={repo.localPath}
+                      onClick={() => handleOpenPath(repo.localPath)}
+                    >
+                      {repo.localPath}
+                    </button>
+                  </td>
                   <td>
                     <div className="action-cell">
                       <button type="button" onClick={() => loadDetail(repo, "overview")}>
                         详情
                       </button>
                       <button type="button" onClick={() => handleRescan(repo.id)} disabled={isBusy(`rescan:${repo.id}`)}>
-                        重扫
+                        刷新
                       </button>
                       <button type="button" onClick={() => handleRemoveRepository(repo.id)} disabled={isBusy(`remove:${repo.id}`)}>
                         移除
@@ -986,132 +1519,6 @@ function App() {
         </div>
           </section>
 
-          <section className="panel">
-            <div className="toolbar">
-              <h2>更新历史</h2>
-              <div style={{ display: "flex", gap: "8px" }}>
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  onClick={handleClearHistory}
-                  disabled={isBusy("historyClear") || !(scheduler.runHistory || []).length}
-                >
-                  清空日志
-                </button>
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  onClick={() => setHistorySectionOpen((v) => !v)}
-                >
-                  {historySectionOpen ? "收起" : "展开"}
-                </button>
-              </div>
-            </div>
-            {historySectionOpen ? (
-              <>
-                <div className="pagination-row">
-                  <input
-                    value={historyKeyword}
-                    onChange={(event) => {
-                      setHistoryKeyword(event.target.value);
-                      setHistoryPage(1);
-                    }}
-                    placeholder="查询历史（时间/状态/仓库名/失败原因）"
-                  />
-                  <label>
-                    每页
-                    <select
-                      value={historyPageSize}
-                      onChange={(event) => {
-                        setHistoryPageSize(Number(event.target.value));
-                        setHistoryPage(1);
-                      }}
-                    >
-                      <option value={5}>5</option>
-                      <option value={10}>10</option>
-                      <option value={20}>20</option>
-                    </select>
-                  </label>
-                </div>
-                <ul className="detail-list">
-                  {pagedHistory.map((record, idx) => {
-                    const key = `${record.startedAt}-${idx}`;
-                    return (
-                      <li key={key}>
-                        <strong>
-                          {new Date(record.startedAt).toLocaleString()} - 成功 {record.successCount}/{record.total}
-                        </strong>
-                        <p className="muted">失败 {record.failCount} 个</p>
-                        <button
-                          type="button"
-                          className="ghost-btn"
-                          onClick={() => toggleHistoryExpand(key)}
-                        >
-                          {expandedHistoryKeys.includes(key) ? "收起详情" : "展开详情"}
-                        </button>
-                        <button
-                          type="button"
-                          className="ghost-btn"
-                          onClick={() => handleDeleteHistoryRecord(record.startedAt)}
-                          disabled={isBusy(`historyDelete:${record.startedAt || ""}`)}
-                        >
-                          删除
-                        </button>
-                        {expandedHistoryKeys.includes(key) ? (
-                          <ul className="history-detail-list">
-                            {(() => {
-                              const filtered = (record.results || []).filter((item) =>
-                                failOnlyHistoryKeys.includes(key) ? !item.success : true,
-                              );
-                              return (
-                                <>
-                                  <label className="checkbox-line">
-                                    <input
-                                      type="checkbox"
-                                      checked={failOnlyHistoryKeys.includes(key)}
-                                      onChange={() => toggleHistoryFailOnly(key)}
-                                    />
-                                    只看失败项
-                                  </label>
-                                  {filtered.map((item) => (
-                                    <li key={`${item.id}-${item.name}`}>
-                                      <span>{item.name}</span>
-                                      <span className={item.success ? "risk-low" : "risk-high"}>
-                                        {item.success ? "成功" : `失败：${item.message || "未知错误"}`}
-                                      </span>
-                                    </li>
-                                  ))}
-                                  {!filtered.length ? <li className="muted">当前筛选下无结果</li> : null}
-                                </>
-                              );
-                            })()}
-                          </ul>
-                        ) : null}
-                      </li>
-                    );
-                  })}
-                  {!pagedHistory.length ? <li className="muted">暂无历史记录</li> : null}
-                </ul>
-                <div className="pagination-row">
-                  <button type="button" onClick={() => setHistoryPage((p) => Math.max(p - 1, 1))} disabled={historyPage <= 1}>
-                    上一页
-                  </button>
-                  <span>
-                    第 {historyPage} / {historyTotalPages} 页
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setHistoryPage((p) => Math.min(p + 1, historyTotalPages))}
-                    disabled={historyPage >= historyTotalPages}
-                  >
-                    下一页
-                  </button>
-                </div>
-              </>
-            ) : (
-              <p className="muted">点击“展开”查看更新历史</p>
-            )}
-          </section>
         </>
       ) : (
         <section className="panel">
@@ -1191,6 +1598,7 @@ function App() {
                   </div>
                   <p>语言：{detailRepo.language || "未知"}</p>
                   <p>框架：{detailRepo.projectInfo?.framework || "未知"}</p>
+                  <p>许可证风险：{detailRepo.licenseInfo?.riskLevel || "unknown"}</p>
                   <p>项目类型：{detailRepo.projectInfo?.projectType || "未知"}</p>
                   <p>活跃度：{detailRepo.activityInfo?.commitFrequency || "未知"}</p>
                   <p>简介：{detailRepo.readmeSummary || "暂无"}</p>
@@ -1303,35 +1711,165 @@ function App() {
               </button>
             </div>
             <div className="tab-panel">
-              <label className="checkbox-line">
-                <input
-                  type="checkbox"
-                  checked={scheduleModal.enabled}
-                  onChange={(event) =>
-                    setScheduleModal((prev) => ({ ...prev, enabled: event.target.checked }))
-                  }
-                />
-                启用该仓库定时更新
-              </label>
-              <div style={{ marginTop: "10px" }}>
-                <label>
-                  更新间隔（分钟）
+              <div className="schedule-config">
+                <label className="checkbox-line">
                   <input
-                    className="interval-input"
-                    type="number"
-                    min="1"
-                    value={scheduleModal.intervalMinutes}
+                    type="checkbox"
+                    checked={scheduleModal.enabled}
                     onChange={(event) =>
-                      setScheduleModal((prev) => ({
-                        ...prev,
-                        intervalMinutes: Number(event.target.value || 1),
-                      }))
+                      setScheduleModal((prev) => ({ ...prev, enabled: event.target.checked }))
                     }
-                    disabled={!scheduleModal.enabled}
                   />
+                  启用该仓库定时更新
                 </label>
+
+                <div className="schedule-hint">
+                  <span className="schedule-hint-icon">{getScheduleModeInfo(scheduleModal.mode).icon}</span>
+                  <span>{getScheduleModeInfo(scheduleModal.mode).label}</span>
+                </div>
+
+                <div className="schedule-grid">
+                  <label className="field-block">
+                    <span>更新策略</span>
+                    <select
+                      value={scheduleModal.mode}
+                      onChange={(event) =>
+                        setScheduleModal((prev) => ({ ...prev, mode: event.target.value }))
+                      }
+                      disabled={!scheduleModal.enabled}
+                    >
+                      <option value="interval">每隔多少分钟</option>
+                      <option value="daily">每天固定时间</option>
+                      <option value="weekly">每周固定时间</option>
+                      <option value="monthly">每月固定时间</option>
+                      <option value="every_days">每多少天</option>
+                      <option value="once">指定时间（一次）</option>
+                    </select>
+                  </label>
+
+                  {scheduleModal.mode === "interval" ? (
+                    <label className="field-block">
+                      <span>更新间隔（分钟）</span>
+                      <input
+                        className="interval-input"
+                        type="number"
+                        min="1"
+                        value={scheduleModal.intervalMinutes}
+                        onChange={(event) =>
+                          setScheduleModal((prev) => ({
+                            ...prev,
+                            intervalMinutes: Number(event.target.value || 1),
+                          }))
+                        }
+                        disabled={!scheduleModal.enabled}
+                      />
+                    </label>
+                  ) : null}
+
+                  {["daily", "weekly", "monthly", "every_days"].includes(scheduleModal.mode) ? (
+                    <label className="field-block">
+                      <span>执行时间</span>
+                      <input
+                        type="time"
+                        value={scheduleModal.timeOfDay}
+                        onChange={(event) =>
+                          setScheduleModal((prev) => ({ ...prev, timeOfDay: event.target.value }))
+                        }
+                        disabled={!scheduleModal.enabled}
+                      />
+                    </label>
+                  ) : null}
+
+                  {scheduleModal.mode === "weekly" ? (
+                    <label className="field-block">
+                      <span>星期</span>
+                      <select
+                        value={scheduleModal.weekday}
+                        onChange={(event) =>
+                          setScheduleModal((prev) => ({ ...prev, weekday: Number(event.target.value) }))
+                        }
+                        disabled={!scheduleModal.enabled}
+                      >
+                        <option value={0}>周一</option>
+                        <option value={1}>周二</option>
+                        <option value={2}>周三</option>
+                        <option value={3}>周四</option>
+                        <option value={4}>周五</option>
+                        <option value={5}>周六</option>
+                        <option value={6}>周日</option>
+                      </select>
+                    </label>
+                  ) : null}
+
+                  {scheduleModal.mode === "monthly" ? (
+                    <label className="field-block">
+                      <span>每月第几天</span>
+                      <input
+                        className="interval-input"
+                        type="number"
+                        min="1"
+                        max="31"
+                        value={scheduleModal.dayOfMonth}
+                        onChange={(event) =>
+                          setScheduleModal((prev) => ({
+                            ...prev,
+                            dayOfMonth: Number(event.target.value || 1),
+                          }))
+                        }
+                        disabled={!scheduleModal.enabled}
+                      />
+                    </label>
+                  ) : null}
+
+                  {scheduleModal.mode === "every_days" ? (
+                    <>
+                      <label className="field-block">
+                        <span>每多少天</span>
+                        <input
+                          className="interval-input"
+                          type="number"
+                          min="1"
+                          value={scheduleModal.everyDays}
+                          onChange={(event) =>
+                            setScheduleModal((prev) => ({
+                              ...prev,
+                              everyDays: Number(event.target.value || 1),
+                            }))
+                          }
+                          disabled={!scheduleModal.enabled}
+                        />
+                      </label>
+                      <label className="field-block">
+                        <span>起始日期</span>
+                        <input
+                          type="date"
+                          value={scheduleModal.startDate}
+                          onChange={(event) =>
+                            setScheduleModal((prev) => ({ ...prev, startDate: event.target.value }))
+                          }
+                          disabled={!scheduleModal.enabled}
+                        />
+                      </label>
+                    </>
+                  ) : null}
+
+                  {scheduleModal.mode === "once" ? (
+                    <label className="field-block field-span-2">
+                      <span>指定时间</span>
+                      <input
+                        type="datetime-local"
+                        value={scheduleModal.onceAt}
+                        onChange={(event) =>
+                          setScheduleModal((prev) => ({ ...prev, onceAt: event.target.value }))
+                        }
+                        disabled={!scheduleModal.enabled}
+                      />
+                    </label>
+                  ) : null}
+                </div>
               </div>
-              <div style={{ marginTop: "12px", display: "flex", gap: "8px" }}>
+
+              <div className="schedule-action-row">
                 <button
                   type="button"
                   onClick={handleConfigSchedule}
@@ -1340,6 +1878,118 @@ function App() {
                   保存
                 </button>
                 <button type="button" className="ghost-btn" onClick={closeScheduleModal}>
+                  取消
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {taskDetailModal.open ? (
+        <div className="modal-mask" onClick={closeTaskDetail}>
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-header">
+              <h3>拉取任务详情</h3>
+              <button type="button" onClick={closeTaskDetail}>
+                关闭
+              </button>
+            </div>
+            <div className="tab-panel">
+              <p>目标路径：{taskDetailModal.task?.targetPath || "未指定"}</p>
+              <p className="muted">
+                开始：{taskDetailModal.task?.startedAt ? new Date(taskDetailModal.task.startedAt).toLocaleString() : "暂无"}，结束：
+                {taskDetailModal.task?.endedAt ? new Date(taskDetailModal.task.endedAt).toLocaleString() : "进行中"}
+              </p>
+              <ul className="batch-task-sublist">
+                {(taskDetailModal.task?.items || []).map((item) => (
+                  <li key={`${taskDetailModal.task.taskId}-${item.index}`}>
+                    <div>
+                      <p className="batch-item-url" title={item.remoteUrl}>{item.remoteUrl}</p>
+                      <p className="muted">
+                        开始：{item.startedAt ? new Date(item.startedAt).toLocaleString() : "暂无"}，结束：
+                        {item.endedAt ? new Date(item.endedAt).toLocaleString() : "进行中"}
+                      </p>
+                      {item.message ? <p className={item.status === "failed" ? "risk-high" : "muted"}>{item.message}</p> : null}
+                    </div>
+                    <span className={item.status === "failed" ? "risk-high" : item.status === "success" ? "risk-low" : "muted"}>
+                      {item.status === "pending" ? "等待中" : item.status === "running" ? "进行中" : item.status === "success" ? "成功" : item.status === "cancelled" ? "已取消" : "失败"}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {taskEditModal.open ? (
+        <div className="modal-mask" onClick={closeTaskEdit}>
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-header">
+              <h3>编辑任务配置</h3>
+              <button type="button" onClick={closeTaskEdit}>
+                关闭
+              </button>
+            </div>
+            <div className="tab-panel">
+              {(() => {
+                const currentTask = pullTasks.find((task) => task.taskId === taskEditModal.taskId);
+                if (!currentTask) return null;
+                return (
+                  <p className="muted">
+                    任务统计：总数 {currentTask.total || 0}，成功 {currentTask.successCount || 0}，失败 {currentTask.failCount || 0}，
+                    进度 {currentTask.progress || 0}%
+                  </p>
+                );
+              })()}
+              <label className="field-block">
+                <span>目标路径</span>
+                <div className="batch-path-row">
+                  <input
+                    value={taskEditModal.targetPath}
+                    onChange={(event) =>
+                      setTaskEditModal((prev) => ({ ...prev, targetPath: event.target.value }))
+                    }
+                    placeholder="任务目标路径（可选）"
+                  />
+                  <button
+                    type="button"
+                    onClick={handlePickTaskEditFolder}
+                    disabled={folderDialogBusy || isBusy("pickTaskEditFolder")}
+                  >
+                    选择文件夹
+                  </button>
+                </div>
+              </label>
+              <label className="field-block">
+                <span>模式</span>
+                <select
+                  value={taskEditModal.mode}
+                  onChange={(event) =>
+                    setTaskEditModal((prev) => ({ ...prev, mode: event.target.value }))
+                  }
+                >
+                  <option value="sync">自动同步（存在则更新，不存在则克隆）</option>
+                  <option value="update-only">仅更新（仓库必须已存在）</option>
+                  <option value="clone-only">仅克隆（仓库必须不存在）</option>
+                </select>
+              </label>
+              <label className="field-block">
+                <span>备注</span>
+                <input
+                  value={taskEditModal.description}
+                  onChange={(event) =>
+                    setTaskEditModal((prev) => ({ ...prev, description: event.target.value }))
+                  }
+                  placeholder="任务备注（可选）"
+                />
+              </label>
+              <div className="schedule-action-row">
+                <button type="button" onClick={handleSaveTaskEdit}>
+                  保存
+                </button>
+                <button type="button" className="ghost-btn" onClick={closeTaskEdit}>
                   取消
                 </button>
               </div>

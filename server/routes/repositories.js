@@ -13,19 +13,59 @@ function normalizeRemoteUrl(url) {
   return String(url || "").trim().replace(/\.git$/i, "").toLowerCase();
 }
 
+function findGitCandidatesInChildren(basePath) {
+  try {
+    const entries = fs.readdirSync(basePath, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(basePath, entry.name))
+      .filter((childPath) => fs.existsSync(path.join(childPath, ".git")))
+      .slice(0, 10);
+  } catch (error) {
+    return [];
+  }
+}
+
 async function ensureValidGitRepository(localPath) {
-  const absolutePath = path.resolve(localPath);
+  const normalizedInput = String(localPath || "").trim().replace(/^['"]|['"]$/g, "");
+  const absolutePath = path.resolve(normalizedInput);
   if (!fs.existsSync(absolutePath)) {
-    throw new Error("本地路径不存在");
+    throw new Error(`本地路径不存在：${absolutePath}`);
   }
   const stat = fs.statSync(absolutePath);
   if (!stat.isDirectory()) {
     throw new Error("该路径不是文件夹");
   }
+  const gitMarker = path.join(absolutePath, ".git");
+  const hasGitMarker = fs.existsSync(gitMarker);
   const git = simpleGit({ baseDir: absolutePath });
-  const isRepo = await git.checkIsRepo();
+  let isRepo = false;
+  try {
+    const revParse = await git.raw(["rev-parse", "--is-inside-work-tree"]);
+    if (String(revParse || "").trim() === "true") {
+      isRepo = true;
+    }
+  } catch (error) {
+    // ignore: fallback to other checks
+  }
   if (!isRepo) {
-    throw new Error("不是一个有效的 Git 仓库");
+    try {
+      isRepo = await git.checkIsRepo();
+    } catch (error) {
+      isRepo = false;
+    }
+  }
+  if (!isRepo && hasGitMarker) {
+    isRepo = true;
+  }
+  if (!isRepo) {
+    const candidates = findGitCandidatesInChildren(absolutePath);
+    if (candidates.length) {
+      throw new Error(
+        `不是一个有效的 Git 仓库，仓库路径：${absolutePath}。检测到该目录下存在 Git 子项目，可尝试选择：${candidates.join("、")}`,
+      );
+    }
+    throw new Error(`不是一个有效的 Git 仓库，仓库路径：${absolutePath}`);
   }
   return absolutePath;
 }
@@ -123,7 +163,7 @@ router.post("/", async (req, res) => {
     }
 
     logger.step("开始扫描仓库信息");
-    const scanned = await scanRepository(localPath, remoteUrl);
+    const scanned = await scanRepository(absolutePath, remoteUrl);
     logger.step("仓库扫描完成", { name: scanned.name, language: scanned.language });
     const finalDescription = String(description || "").trim() || buildAutoDescription(scanned);
     const now = new Date().toISOString();
@@ -144,7 +184,7 @@ router.post("/", async (req, res) => {
   } catch (error) {
     logger.error(`添加仓库失败：${error.message}`);
     logger.finalize("failed");
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(400).json({ success: false, message: error.message });
   }
 });
 
@@ -241,19 +281,43 @@ router.post("/:id/schedule", (req, res) => {
 });
 
 router.post("/:id/schedule/run", async (req, res) => {
+  const logger = createOperationLogger({ type: "repo-schedule-run", repoId: req.params.id });
   try {
     const repositories = readRepositories();
     const index = repositories.findIndex((item) => item.id === req.params.id);
     if (index < 0) {
+      logger.error("仓库不存在");
+      logger.finalize("failed");
       return res.status(404).json({ success: false, message: "仓库不存在" });
     }
     const current = repositories[index];
+    logger.step("开始执行单仓立即更新", {
+      repoId: current.id,
+      repoName: current.name,
+      localPath: current.localPath,
+      remoteUrl: current.remoteUrl,
+    });
     if (!current.remoteUrl) {
+      logger.error("仓库没有远程地址，无法执行更新");
+      logger.finalize("failed");
       return res.status(400).json({ success: false, message: "该仓库没有远程地址，无法执行更新" });
     }
     const git = simpleGit({ baseDir: current.localPath });
+    logger.step("执行 Git 命令", {
+      command: "git pull",
+      baseDir: current.localPath,
+    });
     await git.pull();
+    logger.step("Git pull 完成，开始扫描仓库", {
+      command: "scanRepository(localPath, remoteUrl)",
+      localPath: current.localPath,
+      remoteUrl: current.remoteUrl,
+    });
     const scanned = await scanRepository(current.localPath, current.remoteUrl);
+    logger.step("扫描完成，准备写回仓库数据", {
+      language: scanned.language,
+      branch: scanned.gitInfo?.currentBranch,
+    });
     const now = new Date().toISOString();
     repositories[index] = {
       ...current,
@@ -268,8 +332,15 @@ router.post("/:id/schedule/run", async (req, res) => {
       lastScannedAt: now,
     };
     writeRepositories(repositories);
-    return res.json({ success: true, data: repositories[index], message: "已执行单仓更新" });
+    logger.step("单仓立即更新完成", {
+      repoId: current.id,
+      updatedAt: now,
+    });
+    logger.finalize("success");
+    return res.json({ success: true, data: repositories[index], message: "已执行单仓更新（含 pull + scan）" });
   } catch (error) {
+    logger.error(`单仓立即更新失败：${error.message}`);
+    logger.finalize("failed");
     return res.status(500).json({ success: false, message: error.message });
   }
 });
@@ -299,6 +370,7 @@ router.post("/:id/pull", async (req, res) => {
     }
     logger.step("开始执行 pull", { repoName: repository.name, localPath: repository.localPath });
     const git = simpleGit({ baseDir: repository.localPath });
+    logger.step("执行 Git 命令", { command: "git pull", baseDir: repository.localPath });
     const result = await git.pull();
     logger.step("pull 执行完成");
     logger.finalize("success");

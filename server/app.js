@@ -92,6 +92,20 @@ function selectFolderBySystemDialog() {
   }
 }
 
+function normalizeSelectedFolderPath(rawOutput) {
+  const text = String(rawOutput || "").replace(/\u0000/g, "").trim();
+  if (!text || text === "__CANCELLED__") return "";
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^['"]|['"]$/g, ""))
+    .filter(Boolean);
+  if (!lines.length) return "";
+  const candidate =
+    lines.find((line) => /^[a-zA-Z]:\\/.test(line) || line.startsWith("\\\\") || line.startsWith("/")) ||
+    lines[lines.length - 1];
+  return candidate.trim();
+}
+
 async function pullAndRescanRepository(repository) {
   const git = simpleGit({ baseDir: repository.localPath });
   await git.pull();
@@ -315,10 +329,11 @@ app.post("/api/remote/sync", async (req, res) => {
 });
 
 app.get("/api/system/select-folder", (req, res) => {
-  const selectedPath = selectFolderBySystemDialog();
+  const selectedPath = normalizeSelectedFolderPath(selectFolderBySystemDialog());
   if (!selectedPath) {
     return res.status(400).json({ success: false, message: "未选择文件夹或系统不支持目录选择器" });
   }
+  console.log("select-folder selected:", selectedPath);
   return res.json({ success: true, data: { path: selectedPath } });
 });
 

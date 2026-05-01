@@ -1,36 +1,33 @@
-const fs = require("fs");
-const path = require("path");
 const { v4: uuidv4 } = require("uuid");
-
-const logFile = path.resolve(__dirname, "../../data/operation-logs.json");
-
-function ensureLogFile() {
-  const dir = path.dirname(logFile);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  if (!fs.existsSync(logFile)) fs.writeFileSync(logFile, "[]", "utf-8");
-}
+const { db } = require("./sqlite");
 
 function readLogs() {
-  ensureLogFile();
-  try {
-    const data = JSON.parse(fs.readFileSync(logFile, "utf-8"));
-    return Array.isArray(data) ? data : [];
-  } catch (error) {
-    return [];
-  }
-}
-
-function writeLogs(logs) {
-  ensureLogFile();
-  const temp = `${logFile}.tmp`;
-  fs.writeFileSync(temp, JSON.stringify(logs, null, 2), "utf-8");
-  fs.renameSync(temp, logFile);
+  const rows = db
+    .prepare("SELECT data FROM operation_logs ORDER BY started_at DESC LIMIT 1000")
+    .all();
+  return rows
+    .map((row) => {
+      try {
+        return JSON.parse(row.data);
+      } catch (error) {
+        return null;
+      }
+    })
+    .filter(Boolean);
 }
 
 function appendLog(entry) {
-  const logs = readLogs();
-  logs.unshift(entry);
-  writeLogs(logs.slice(0, 1000));
+  db.prepare(
+    "INSERT OR REPLACE INTO operation_logs (operation_id, started_at, data) VALUES (?, ?, ?)",
+  ).run(entry.operationId, entry.startedAt || new Date().toISOString(), JSON.stringify(entry));
+  db.prepare(
+    `
+    DELETE FROM operation_logs
+    WHERE operation_id NOT IN (
+      SELECT operation_id FROM operation_logs ORDER BY started_at DESC LIMIT 1000
+    )
+    `,
+  ).run();
 }
 
 function createOperationLogger({ type, repoId = null, repoName = null, target = null }) {
