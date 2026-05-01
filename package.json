@@ -1,0 +1,30 @@
+{
+  "name": "huazegitmanager",
+  "version": "1.0.0",
+  "description": "",
+  "main": "server.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "dev:server": "nodemon --watch server --watch server.js --ext js,cjs,mjs --ignore data/** --ignore web/** --ignore docs/** server.js",
+    "dev:web": "npm --prefix web run dev",
+    "dev": "concurrently \"npm run dev:server\" \"npm run dev:web\"",
+    "build:web": "npm --prefix web run build",
+    "start": "node server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "express": "^5.2.1",
+    "simple-git": "^3.36.0",
+    "uuid": "^14.0.0"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "nodemon": "^3.1.14"
+  }
+}

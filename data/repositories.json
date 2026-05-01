@@ -1,0 +1,58 @@
+[
+  {
+    "id": "7bb653aa-78ba-4f55-b7a7-f686acf512f1",
+    "name": "fuzzDicts",
+    "localPath": "P:\\open_code\\web_tool\\fuzzDicts",
+    "remoteUrl": "https://github.com/TheKingOfDuck/fuzzDicts.git",
+    "language": "未知",
+    "addedAt": "2026-05-01T07:07:12.524Z",
+    "lastScannedAt": "2026-05-01T07:10:36.705Z",
+    "gitInfo": {
+      "currentBranch": "master",
+      "latestCommit": {
+        "hash": "0652d6581311616576f347f9b7be61c9746462e4",
+        "message": "Merge pull request #22 from aaddmin1122345/master",
+        "author": "鸭王",
+        "date": "2023-11-13T11:48:29+08:00"
+      },
+      "branchCount": 2,
+      "totalCommits": 1
+    },
+    "sizeInfo": {
+      "totalSizeMB": 50.84,
+      "fileCount": 194
+    },
+    "readmeSummary": "fuzzDictsWeb Pentesting Fuzz 字典,一个就够了。log 不定期更新，使用前建议git pull一下，同步更新。分享字典建议直接提交PR 20210608:在rcePayloads字典下添加了一个Remote Code Execution ( Unix and Windows )中提到的所有Payload。20201202:在目录字典下更新了一个Se7en师傅给的admi",
+    "hasReadme": true,
+    "licenseInfo": {
+      "hasLicense": false,
+      "licenseFile": null,
+      "licenseType": null,
+      "spdxId": null,
+      "canCommercialUse": false,
+      "canModify": false,
+      "canDistribute": false,
+      "canSublicense": false,
+      "mustOpenSource": false,
+      "riskLevel": "high",
+      "riskNote": "未找到 LICENSE 文件，默认保留所有权利，存在法律风险",
+      "licenseText": null
+    },
+    "projectInfo": {
+      "projectType": "未知",
+      "framework": "未知",
+      "mainDeps": [],
+      "hasPackageJson": false,
+      "hasDockerfile": false,
+      "hasCI": false,
+      "entryFile": null
+    },
+    "activityInfo": {
+      "lastCommitDaysAgo": 900,
+      "commitFrequency": "停滞",
+      "status": "dead"
+    },
+    "description": "fuzzDictsWeb Pentesting Fuzz 字典,一个就够了。log 不定期更新，使用前建议git pull一下，同步更新。分享字典建议直接提交PR 20210608:在rcePayloads字典下添加了一个Remote Code Execution ( Unix and Windows )中提到的所有Payload。20201202:在目录字典下更新了一个Se7en师傅给的admi",
+    "tags": []
+  }
+]
