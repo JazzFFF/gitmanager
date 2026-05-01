@@ -12,6 +12,8 @@
     "dev": "concurrently \"npm run dev:server\" \"npm run dev:web\"",
     "dev:single": "pip install -r backend_django/requirements.txt && npm run build:web && npm run dev:server",
     "build:web": "npm --prefix web run build",
+    "build:binary:win": "scripts\\build-binary.bat",
+    "build:binary:linux": "sh ./scripts/build-binary.sh",
     "start": "python backend_django/manage.py runserver 0.0.0.0:8050"
   },
   "keywords": [],
