@@ -1,16 +1,68 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
+import {
+  ActionMenu,
+  ConfirmModal,
+  PathChips,
+  StatusBadge,
+  ToastStack,
+} from "./uiBits";
+
+const ACCESS_TOKEN_KEY = "huaze_access_token";
 
 const DETAIL_TABS = [
   { key: "overview", label: "概览" },
+  { key: "branches", label: "分支" },
+  { key: "status", label: "工作区" },
+  { key: "gitignore", label: ".gitignore" },
   { key: "logs", label: "操作日志" },
   { key: "license", label: "许可证" },
   { key: "tech", label: "技术栈" },
-  { key: "github", label: "GitHub" },
+  { key: "remotes", label: "远程" },
   { key: "commits", label: "Commits" },
   { key: "readme", label: "README" },
   { key: "tree", label: "文件树" },
 ];
+
+const NAV_GROUPS = [
+  {
+    title: "工作台",
+    items: [
+      { key: "repos", label: "仓库列表", desc: "管理本地仓库" },
+      { key: "tasks", label: "任务中心", desc: "远程批量与磁盘扫描" },
+    ],
+  },
+  {
+    title: "入库",
+    items: [
+      { key: "add-local", label: "本地添加", desc: "添加单个本地仓库" },
+      { key: "disk-scan", label: "磁盘扫描", desc: "扫描磁盘批量导入" },
+      { key: "remote", label: "互联网仓库", desc: "拉取与批量同步" },
+    ],
+  },
+  {
+    title: "资产",
+    items: [{ key: "tags", label: "标签分组", desc: "标签管理与批量打标" }],
+  },
+  {
+    title: "运维",
+    items: [
+      { key: "scheduler", label: "定时更新", desc: "全局开关与运行历史" },
+      { key: "stats", label: "数据统计", desc: "分布与健康指标" },
+      { key: "audit", label: "审计日志", desc: "全局操作记录" },
+    ],
+  },
+  {
+    title: "系统",
+    items: [
+      { key: "credentials", label: "凭证与环境", desc: "代理与认证提示" },
+      { key: "settings", label: "设置", desc: "更新策略与访问令牌" },
+      { key: "about", label: "关于", desc: "版本与备份" },
+    ],
+  },
+];
+
+const NAV_FLAT = NAV_GROUPS.flatMap((group) => group.items);
 
 function App() {
   const [view, setView] = useState("repos");
@@ -20,6 +72,13 @@ function App() {
     localPath: "",
     description: "",
   });
+  const [diskScanForm, setDiskScanForm] = useState({
+    rootPath: "",
+    maxDepth: 6,
+  });
+  const [diskDrives, setDiskDrives] = useState([]);
+  const [diskScanTask, setDiskScanTask] = useState(null);
+  const [diskScanSelectedPaths, setDiskScanSelectedPaths] = useState([]);
   const [remoteForm, setRemoteForm] = useState({
     remoteUrl: "",
     targetPath: "",
@@ -48,20 +107,50 @@ function App() {
   const [keyword, setKeyword] = useState("");
   const [languageFilter, setLanguageFilter] = useState("");
   const [riskFilter, setRiskFilter] = useState("");
-  const [message, setMessage] = useState("");
+  const [favoriteOnly, setFavoriteOnly] = useState(false);
+  const [message, setMessageBanner] = useState("");
+  const [toasts, setToasts] = useState([]);
   const [loading, setLoading] = useState(false);
   const [busyMap, setBusyMap] = useState({});
   const [folderDialogBusy, setFolderDialogBusy] = useState(false);
   const folderDialogLockRef = useRef(false);
   const taskPollTimersRef = useRef({});
+  const diskScanPollRef = useRef(null);
+  const toastIdRef = useRef(0);
   const [selectedIds, setSelectedIds] = useState([]);
   const [sortConfig, setSortConfig] = useState({ key: "index", order: "asc" });
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
+  const [actionMenuRepoId, setActionMenuRepoId] = useState(null);
+  const [confirmDialog, setConfirmDialog] = useState({
+    open: false,
+    mode: "remove",
+    repo: null,
+  });
+  const [duplicates, setDuplicates] = useState(null);
+  const [showDuplicates, setShowDuplicates] = useState(false);
+  const [tagsList, setTagsList] = useState([]);
+  const [tagBatchForm, setTagBatchForm] = useState({ tags: "", mode: "add" });
+  const [tasksCenter, setTasksCenter] = useState(null);
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [credentials, setCredentials] = useState(null);
+  const [settingsForm, setSettingsForm] = useState({
+    updateStrategy: "ff-only",
+    allowStash: false,
+    skipIfDirty: true,
+    maxWorkers: 6,
+    defaultScanDepth: 6,
+    accessToken: "",
+    notifyOnTaskDone: true,
+    httpProxy: "",
+    httpsProxy: "",
+    recentPaths: [],
+  });
   const [columns, setColumns] = useState([
     { key: "index", label: "序号", width: 70, sortable: true },
     { key: "select", label: "选择", width: 70, sortable: false },
     { key: "name", label: "仓库名", width: 180, sortable: true },
+    { key: "gitStatus", label: "Git状态", width: 130, sortable: true },
     { key: "diskSize", label: "磁盘占用", width: 120, sortable: true },
     { key: "description", label: "备注", width: 180, sortable: true },
     { key: "license", label: "协议", width: 130, sortable: true },
@@ -71,7 +160,7 @@ function App() {
     { key: "updateTime", label: "更新时间", width: 180, sortable: true },
     { key: "schedule", label: "定时更新", width: 180, sortable: false },
     { key: "path", label: "路径", width: 260, sortable: true },
-    { key: "actions", label: "操作", width: 280, sortable: false },
+    { key: "actions", label: "操作", width: 220, sortable: false },
   ]);
   const [detailRepo, setDetailRepo] = useState(null);
   const [activeTab, setActiveTab] = useState("overview");
@@ -94,18 +183,53 @@ function App() {
     commits: [],
     readme: null,
     tree: [],
+    branches: [],
+    statusSummary: null,
+    gitignore: null,
   });
+
+  function dismissToast(id) {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }
+
+  function pushToast(toastMessage, type = "info") {
+    const id = ++toastIdRef.current;
+    setToasts((prev) => [...prev, { id, message: toastMessage, type }]);
+    setTimeout(() => dismissToast(id), 4200);
+  }
+
+  function setMessage(toastMessage) {
+    setMessageBanner(toastMessage);
+    if (!toastMessage) return;
+    const type = /失败|错误|超时|无法|请先|请至少|请填写|请勾选|未获取|异常/.test(toastMessage)
+      ? "error"
+      : /成功|完成|已|打开/.test(toastMessage)
+        ? "success"
+        : "info";
+    pushToast(toastMessage, type);
+  }
+
+  function notify(toastMessage, type = "info") {
+    setMessageBanner(toastMessage);
+    pushToast(toastMessage, type);
+  }
 
   async function request(url, options = {}) {
     const { timeoutMs = 8000, ...fetchOptions } = options;
     let response;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const token = localStorage.getItem(ACCESS_TOKEN_KEY) || "";
+    const headers = {
+      "Content-Type": "application/json",
+      ...(fetchOptions.headers || {}),
+    };
+    if (token) headers["X-Access-Token"] = token;
     try {
       response = await fetch(url, {
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
         ...fetchOptions,
+        headers,
+        signal: controller.signal,
       });
     } catch (error) {
       if (error?.name === "AbortError") {
@@ -160,7 +284,7 @@ function App() {
       const data = await request(`/api/repositories?${params.toString()}`);
       setRepositories(data);
     } catch (error) {
-      setMessage(error.message);
+      notify(error.message, "error");
     } finally {
       setLoading(false);
     }
@@ -172,7 +296,7 @@ function App() {
       const data = await request("/api/stats");
       setStats(data);
     } catch (error) {
-      setMessage(error.message);
+      notify(error.message, "error");
     } finally {
       setLoading(false);
     }
@@ -182,15 +306,299 @@ function App() {
     try {
       const data = await request("/api/scheduler");
       setScheduler(data);
+      setSettingsForm((prev) => ({
+        ...prev,
+        updateStrategy: data.updateStrategy || "ff-only",
+        allowStash: Boolean(data.allowStash),
+        skipIfDirty: data.skipIfDirty !== false,
+        maxWorkers: Number(data.maxWorkers || 6),
+        defaultScanDepth: Number(data.defaultScanDepth || 6),
+        accessToken: data.accessToken || localStorage.getItem(ACCESS_TOKEN_KEY) || "",
+        notifyOnTaskDone: data.notifyOnTaskDone !== false,
+        httpProxy: data.httpProxy || "",
+        httpsProxy: data.httpsProxy || "",
+        recentPaths: Array.isArray(data.recentPaths) ? data.recentPaths : [],
+      }));
+      if (data.defaultScanDepth) {
+        setDiskScanForm((prev) => ({ ...prev, maxDepth: Number(data.defaultScanDepth) || prev.maxDepth }));
+      }
     } catch (error) {
-      setMessage(error.message);
+      notify(error.message, "error");
+    }
+  }
+
+  async function loadTags() {
+    try {
+      const data = await request("/api/tags");
+      setTagsList(Array.isArray(data) ? data : []);
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function loadTasksCenter() {
+    try {
+      const data = await request("/api/tasks");
+      setTasksCenter(data);
+      if (Array.isArray(data?.remoteBatchTasks)) {
+        setPullTasks(data.remoteBatchTasks);
+      }
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function loadAuditLogs() {
+    try {
+      const data = await request("/api/repositories/logs/list?limit=100");
+      setAuditLogs(Array.isArray(data) ? data : []);
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function loadCredentials() {
+    try {
+      const data = await request("/api/system/credentials");
+      setCredentials(data);
+      setSettingsForm((prev) => ({
+        ...prev,
+        httpProxy: data?.proxy?.httpProxy ?? prev.httpProxy,
+        httpsProxy: data?.proxy?.httpsProxy ?? prev.httpsProxy,
+        recentPaths: Array.isArray(data?.recentPaths) ? data.recentPaths : prev.recentPaths,
+      }));
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function loadDuplicates() {
+    try {
+      const data = await request("/api/repositories/duplicates");
+      setDuplicates(Array.isArray(data) ? data : []);
+      setShowDuplicates(true);
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function handleExportRepos(format = "json") {
+    try {
+      if (format === "csv") {
+        const token = localStorage.getItem(ACCESS_TOKEN_KEY) || "";
+        const headers = {};
+        if (token) headers["X-Access-Token"] = token;
+        const resp = await fetch(`/api/repositories/export?format=csv`, { headers });
+        if (!resp.ok) throw new Error("导出 CSV 失败");
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "repositories.csv";
+        a.click();
+        URL.revokeObjectURL(url);
+        notify("已导出 CSV", "success");
+        return;
+      }
+      const data = await request("/api/repositories/export?format=json");
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "repositories.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      notify("已导出 JSON", "success");
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function handleBatchRefreshGitStatus() {
+    try {
+      const ids = selectedIds.length ? selectedIds : repositories.map((r) => r.id);
+      await runWithBusy("refreshGitStatus", () =>
+        request("/api/repositories/batch/refresh-status", {
+          method: "POST",
+          body: JSON.stringify({ ids }),
+          timeoutMs: 180000,
+        }),
+      );
+      notify(`Git 状态已刷新（${ids.length}）`, "success");
+      await loadRepositories();
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function handleSaveSettings(partial = null) {
+    const payload = partial || settingsForm;
+    try {
+      const data = await runWithBusy("saveSettings", () =>
+        request("/api/system/settings", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }),
+      );
+      if (typeof payload.accessToken === "string") {
+        if (payload.accessToken) localStorage.setItem(ACCESS_TOKEN_KEY, payload.accessToken);
+        else localStorage.removeItem(ACCESS_TOKEN_KEY);
+      }
+      setScheduler(data);
+      setSettingsForm((prev) => ({
+        ...prev,
+        ...payload,
+        recentPaths: Array.isArray(data.recentPaths) ? data.recentPaths : prev.recentPaths,
+      }));
+      notify("设置已保存", "success");
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function handleBackup() {
+    try {
+      const data = await runWithBusy("backup", () =>
+        request("/api/system/backup", { method: "POST" }),
+      );
+      notify(data?.backupPath ? `备份完成：${data.backupPath}` : "备份完成", "success");
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function handleToggleFavorite(repo) {
+    const next = !(repo.favorite || repo.pinned);
+    try {
+      await runWithBusy(`favorite:${repo.id}`, () =>
+        request(`/api/repositories/${repo.id}`, {
+          method: "PUT",
+          body: JSON.stringify({ favorite: next, pinned: next }),
+        }),
+      );
+      notify(next ? "已收藏" : "已取消收藏", "success");
+      await loadRepositories();
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function handleRefreshRepoStatus(repo) {
+    try {
+      await runWithBusy(`refreshStatus:${repo.id}`, () =>
+        request(`/api/repositories/${repo.id}/refresh-status`, { method: "POST" }),
+      );
+      notify("状态已刷新", "success");
+      await loadRepositories();
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function handleRemoteCheck(repo) {
+    try {
+      const data = await runWithBusy(`remoteCheck:${repo.id}`, () =>
+        request(`/api/repositories/${repo.id}/remote-check`, { method: "POST", timeoutMs: 30000 }),
+      );
+      const reachable = data?.reachability?.reachable;
+      notify(
+        reachable === true ? "远程可达" : reachable === false ? "远程不可达" : "远程检测完成",
+        reachable === false ? "error" : "info",
+      );
+      await loadRepositories();
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function handleExportSingleRepo(repo) {
+    try {
+      const blob = new Blob([JSON.stringify(repo, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${repo.name || repo.id}-info.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify("已导出单仓信息", "success");
+    } catch (error) {
+      notify(error.message || "导出失败", "error");
+    }
+  }
+
+  async function handleBatchTags() {
+    const tags = tagBatchForm.tags
+      .split(/[,，\s]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (!selectedIds.length) {
+      notify("请先勾选仓库", "error");
+      return;
+    }
+    if (!tags.length && tagBatchForm.mode !== "set") {
+      notify("请填写标签", "error");
+      return;
+    }
+    try {
+      await runWithBusy("batchTags", () =>
+        request("/api/repositories/tags/batch", {
+          method: "POST",
+          body: JSON.stringify({ ids: selectedIds, tags, mode: tagBatchForm.mode }),
+        }),
+      );
+      notify(`标签已${tagBatchForm.mode === "remove" ? "移除" : tagBatchForm.mode === "set" ? "覆盖" : "添加"}`, "success");
+      await loadRepositories();
+      await loadTags();
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function handleDeleteHistory(startedAt) {
+    try {
+      const data = await request(`/api/scheduler/history/${encodeURIComponent(startedAt)}`, {
+        method: "DELETE",
+      });
+      setScheduler(data);
+      notify("历史记录已删除", "success");
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function handleClearHistory() {
+    try {
+      const data = await request("/api/scheduler/history", { method: "DELETE" });
+      setScheduler(data);
+      notify("更新历史已清空", "success");
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function handleCheckoutBranch(branch) {
+    if (!detailRepo || !branch) return;
+    try {
+      const updated = await runWithBusy(`checkout:${detailRepo.id}`, () =>
+        request(`/api/repositories/${detailRepo.id}/checkout`, {
+          method: "POST",
+          body: JSON.stringify({ branch }),
+        }),
+      );
+      setDetailRepo(updated);
+      notify(`已切换到分支 ${branch}`, "success");
+      await loadRepositories();
+      const branches = await request(`/api/repositories/${detailRepo.id}/branches`);
+      setDetailData((prev) => ({ ...prev, branches: Array.isArray(branches) ? branches : [] }));
+    } catch (error) {
+      notify(error.message, "error");
     }
   }
 
   async function handleSubmit(event) {
     event.preventDefault();
     if (!formData.localPath.trim()) {
-      setMessage("请填写本地仓库路径");
+      notify("请填写本地仓库路径", "error");
       return;
     }
     try {
@@ -201,10 +609,12 @@ function App() {
         });
       });
       setFormData({ localPath: "", description: "" });
-      setMessage("仓库添加成功");
+      notify("仓库添加成功", "success");
+      setView("repos");
       await loadRepositories();
+      await loadScheduler();
     } catch (error) {
-      setMessage(error.message);
+      notify(error.message, "error");
     }
   }
 
@@ -226,6 +636,176 @@ function App() {
     } finally {
       folderDialogLockRef.current = false;
       setFolderDialogBusy(false);
+    }
+  }
+
+  function stopDiskScanPolling() {
+    if (diskScanPollRef.current) {
+      clearInterval(diskScanPollRef.current);
+      diskScanPollRef.current = null;
+    }
+  }
+
+  async function loadDiskDrives() {
+    try {
+      const data = await request("/api/system/list-drives");
+      setDiskDrives(Array.isArray(data) ? data : []);
+    } catch {
+      setDiskDrives([]);
+    }
+  }
+
+  async function handlePickDiskScanFolder() {
+    if (folderDialogLockRef.current) return;
+    folderDialogLockRef.current = true;
+    setFolderDialogBusy(true);
+    setMessage("正在打开系统目录选择窗口...");
+    try {
+      const data = await runWithBusy("pickDiskScanFolder", () =>
+        request("/api/system/select-folder", { timeoutMs: 120000 }),
+      );
+      const pickedPath = resolvePickedPath(data);
+      if (!pickedPath) throw new Error("未获取到有效路径，请重试");
+      setDiskScanForm((prev) => ({ ...prev, rootPath: pickedPath }));
+      setMessage(`已选择扫描目录：${pickedPath}`);
+    } catch (error) {
+      setMessage(error.message);
+    } finally {
+      folderDialogLockRef.current = false;
+      setFolderDialogBusy(false);
+    }
+  }
+
+  async function pollDiskScanTask(taskId) {
+    try {
+      const task = await request(`/api/repositories/disk-scan/${taskId}`, { timeoutMs: 15000 });
+      setDiskScanTask(task);
+      if (task.status === "finished") {
+        const newPaths = (task.items || [])
+          .filter((item) => !item.alreadyExists)
+          .map((item) => item.localPath);
+        setDiskScanSelectedPaths(newPaths);
+        stopDiskScanPolling();
+        setMessage(task.message || `扫描完成，发现 ${task.foundCount || 0} 个仓库`);
+      } else if (task.status === "failed" || task.status === "cancelled") {
+        stopDiskScanPolling();
+        setMessage(task.message || `扫描${task.status === "cancelled" ? "已取消" : "失败"}`);
+      }
+    } catch (error) {
+      stopDiskScanPolling();
+      setMessage(error.message);
+    }
+  }
+
+  async function handleStartDiskScan() {
+    if (!diskScanForm.rootPath.trim()) {
+      setMessage("请先选择要扫描的磁盘或目录");
+      return;
+    }
+    stopDiskScanPolling();
+    setDiskScanSelectedPaths([]);
+    setDiskScanTask(null);
+    try {
+      const data = await runWithBusy("diskScanCreate", () =>
+        request("/api/repositories/disk-scan", {
+          method: "POST",
+          timeoutMs: 20000,
+          body: JSON.stringify({
+            rootPath: diskScanForm.rootPath.trim(),
+            maxDepth: Number(diskScanForm.maxDepth) || 6,
+          }),
+        }),
+      );
+      const taskId = data?.taskId;
+      if (!taskId) throw new Error("未获取到扫描任务 ID");
+      setMessage("磁盘扫描已开始，正在查找 Git 仓库...");
+      const first = await request(`/api/repositories/disk-scan/${taskId}`, { timeoutMs: 15000 });
+      setDiskScanTask(first);
+      if (first.status === "finished") {
+        const newPaths = (first.items || [])
+          .filter((item) => !item.alreadyExists)
+          .map((item) => item.localPath);
+        setDiskScanSelectedPaths(newPaths);
+        setMessage(first.message || `扫描完成，发现 ${first.foundCount || 0} 个仓库`);
+        return;
+      }
+      if (first.status === "failed" || first.status === "cancelled") {
+        setMessage(first.message || `扫描${first.status === "cancelled" ? "已取消" : "失败"}`);
+        return;
+      }
+      diskScanPollRef.current = setInterval(() => {
+        pollDiskScanTask(taskId);
+      }, 1200);
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
+  async function handleCancelDiskScan() {
+    if (!diskScanTask?.taskId) return;
+    try {
+      await runWithBusy("diskScanCancel", () =>
+        request(`/api/repositories/disk-scan/${diskScanTask.taskId}/cancel`, { method: "POST" }),
+      );
+      setMessage("已请求取消扫描");
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
+  function toggleDiskScanItem(localPath) {
+    setDiskScanSelectedPaths((prev) =>
+      prev.includes(localPath) ? prev.filter((p) => p !== localPath) : [...prev, localPath],
+    );
+  }
+
+  function selectAllNewDiskScanItems() {
+    const newPaths = (diskScanTask?.items || [])
+      .filter((item) => !item.alreadyExists)
+      .map((item) => item.localPath);
+    setDiskScanSelectedPaths(newPaths);
+  }
+
+  function clearDiskScanSelection() {
+    setDiskScanSelectedPaths([]);
+  }
+
+  async function handleImportDiskScan() {
+    if (!diskScanSelectedPaths.length) {
+      setMessage("请先勾选要导入的仓库");
+      return;
+    }
+    try {
+      const result = await runWithBusy("diskImport", () =>
+        request("/api/repositories/disk-import", {
+          method: "POST",
+          timeoutMs: 300000,
+          body: JSON.stringify({
+            paths: diskScanSelectedPaths,
+            skipExisting: true,
+          }),
+        }),
+      );
+      notify(
+        result
+          ? `导入完成：成功 ${result.importedCount || 0}，跳过 ${result.skippedCount || 0}，失败 ${result.failedCount || 0}`
+          : "导入完成",
+        Number(result?.failedCount || 0) > 0 ? "error" : "success",
+      );
+      await loadRepositories();
+      await loadScheduler();
+      if (diskScanTask?.taskId) {
+        const task = await request(`/api/repositories/disk-scan/${diskScanTask.taskId}`, {
+          timeoutMs: 15000,
+        });
+        setDiskScanTask(task);
+        const remainNew = (task.items || [])
+          .filter((item) => !item.alreadyExists)
+          .map((item) => item.localPath);
+        setDiskScanSelectedPaths(remainNew);
+      }
+    } catch (error) {
+      setMessage(error.message);
     }
   }
 
@@ -576,9 +1156,9 @@ function App() {
         body: JSON.stringify(nextScheduler),
       });
       setScheduler(data);
-      setMessage("定时更新配置已保存");
+      notify("定时更新配置已保存", "success");
     } catch (error) {
-      setMessage(error.message);
+      notify(error.message, "error");
     } finally {
       setLoading(false);
     }
@@ -588,13 +1168,14 @@ function App() {
     try {
       setLoading(true);
       const summary = await request("/api/scheduler/run", { method: "POST" });
-      setMessage(
+      notify(
         `已执行一次拉取更新：成功 ${summary?.successCount || 0}，失败 ${summary?.failCount || 0}`,
+        Number(summary?.failCount || 0) > 0 ? "error" : "success",
       );
       await loadRepositories();
       await loadScheduler();
     } catch (error) {
-      setMessage(error.message);
+      notify(error.message, "error");
     } finally {
       setLoading(false);
     }
@@ -642,27 +1223,27 @@ function App() {
 
   async function handleRefreshAllStatus() {
     if (!repositories.length) {
-      setMessage("暂无仓库可刷新");
+      notify("暂无仓库可刷新", "error");
       return;
     }
     const ids = repositories.map((repo) => repo.id).filter(Boolean);
     if (!ids.length) {
-      setMessage("未找到可刷新的仓库");
+      notify("未找到可刷新的仓库", "error");
       return;
     }
     try {
       await runWithBusy("refreshAllStatus", () =>
-        request("/api/repositories/batch/scan", {
+        request("/api/repositories/batch/refresh-status", {
           method: "POST",
           body: JSON.stringify({ ids }),
           timeoutMs: 180000,
         }),
       );
-      setMessage(`状态已刷新，共 ${ids.length} 个仓库`);
+      notify(`状态已刷新，共 ${ids.length} 个仓库`, "success");
       await loadRepositories();
       await loadScheduler();
     } catch (error) {
-      setMessage(error.message);
+      notify(error.message, "error");
     }
   }
 
@@ -689,28 +1270,56 @@ function App() {
     }
   }
 
-  async function handleRemoveRepository(id) {
-    const confirmed = window.confirm("确认仅从列表移除该仓库？不会删除磁盘文件。");
-    if (!confirmed) return;
+  function openConfirmRemove(repo) {
+    setConfirmDialog({ open: true, mode: "remove", repo });
+    setActionMenuRepoId(null);
+  }
+
+  function openConfirmDestroy(repo) {
+    setConfirmDialog({ open: true, mode: "destroy", repo });
+    setActionMenuRepoId(null);
+  }
+
+  function closeConfirmDialog() {
+    setConfirmDialog({ open: false, mode: "remove", repo: null });
+  }
+
+  async function handleConfirmDialog() {
+    const repo = confirmDialog.repo;
+    if (!repo) return;
+    const mode = confirmDialog.mode;
+    closeConfirmDialog();
+    if (mode === "destroy") {
+      try {
+        await runWithBusy(`delete:${repo.id}`, () =>
+          request(`/api/repositories/${repo.id}/destroy`, { method: "DELETE" }),
+        );
+        notify("仓库已删除（含磁盘文件）", "success");
+        await loadRepositories();
+      } catch (error) {
+        notify(error.message, "error");
+      }
+      return;
+    }
     try {
-      await runWithBusy(`remove:${id}`, () => request(`/api/repositories/${id}`, { method: "DELETE" }));
-      setMessage("仓库已从列表移除");
+      await runWithBusy(`remove:${repo.id}`, () =>
+        request(`/api/repositories/${repo.id}`, { method: "DELETE" }),
+      );
+      notify("仓库已从列表移除", "success");
       await loadRepositories();
     } catch (error) {
-      setMessage(error.message);
+      notify(error.message, "error");
     }
   }
 
+  async function handleRemoveRepository(id) {
+    const repo = repositories.find((r) => r.id === id) || { id, localPath: "" };
+    openConfirmRemove(repo);
+  }
+
   async function handleDeleteRepository(id) {
-    const confirmed = window.confirm("确认删除该仓库？将删除列表记录和磁盘中的仓库文件，且不可恢复。");
-    if (!confirmed) return;
-    try {
-      await runWithBusy(`delete:${id}`, () => request(`/api/repositories/${id}/destroy`, { method: "DELETE" }));
-      setMessage("仓库已删除（含磁盘文件）");
-      await loadRepositories();
-    } catch (error) {
-      setMessage(error.message);
-    }
+    const repo = repositories.find((r) => r.id === id) || { id, localPath: "" };
+    openConfirmDestroy(repo);
   }
 
   function openScheduleModal(repo) {
@@ -786,17 +1395,40 @@ function App() {
 
   async function handleRunSingleSchedule(repo) {
     try {
-      setMessage(`正在更新：${repo.name}`);
-      await runWithBusy(`scheduleRun:${repo.id}`, () =>
-        request(`/api/repositories/${repo.id}/schedule/run`, {
-          method: "POST",
-          timeoutMs: 120000,
-        }),
-      );
-      setMessage("已执行该仓库更新");
+      notify(`正在智能更新：${repo.name}`, "info");
+      let data;
+      try {
+        data = await runWithBusy(`scheduleRun:${repo.id}`, () =>
+          request(`/api/repositories/${repo.id}/smart-update`, {
+            method: "POST",
+            timeoutMs: 180000,
+          }),
+        );
+      } catch (smartError) {
+        await runWithBusy(`scheduleRun:${repo.id}`, () =>
+          request(`/api/repositories/${repo.id}/schedule/run`, {
+            method: "POST",
+            timeoutMs: 120000,
+          }),
+        );
+        notify(smartError.message ? `智能更新不可用，已回退普通更新` : "已执行该仓库更新", "info");
+        await loadRepositories();
+        return;
+      }
+      const impact = data?.result?.impact;
+      const impactText =
+        impact && typeof impact === "object"
+          ? Object.entries(impact)
+              .map(([k, v]) => `${k}:${v}`)
+              .join("，")
+          : typeof impact === "string"
+            ? impact
+            : "";
+      const baseMsg = data?.result?.message || "智能更新完成";
+      notify(impactText ? `${baseMsg}（影响：${impactText}）` : baseMsg, "success");
       await loadRepositories();
     } catch (error) {
-      setMessage(error.message);
+      notify(error.message, "error");
     }
   }
 
@@ -816,6 +1448,7 @@ function App() {
 
   function getSortValue(repo, key) {
     if (key === "name") return repo.name || "";
+    if (key === "gitStatus") return repo.gitStatus?.syncState || "";
     if (key === "diskSize") return Number(repo.sizeInfo?.totalSizeMB || 0);
     if (key === "description") return repo.description || "";
     if (key === "license") return repo.licenseInfo?.licenseType || "";
@@ -921,8 +1554,20 @@ function App() {
         const data = await request(`/api/repositories/${repo.id}/tree`);
         setDetailData((prev) => ({ ...prev, tree: data }));
       }
+      if (tab === "branches") {
+        const data = await request(`/api/repositories/${repo.id}/branches`);
+        setDetailData((prev) => ({ ...prev, branches: Array.isArray(data) ? data : [] }));
+      }
+      if (tab === "status") {
+        const data = await request(`/api/repositories/${repo.id}/status-summary`);
+        setDetailData((prev) => ({ ...prev, statusSummary: data }));
+      }
+      if (tab === "gitignore") {
+        const data = await request(`/api/repositories/${repo.id}/gitignore`);
+        setDetailData((prev) => ({ ...prev, gitignore: data }));
+      }
     } catch (error) {
-      setMessage(error.message);
+      notify(error.message, "error");
     }
   }
 
@@ -934,7 +1579,10 @@ function App() {
       (tab === "logs" && !detailData.logs.length) ||
       (tab === "commits" && !detailData.commits.length) ||
       (tab === "readme" && detailData.readme === null) ||
-      (tab === "tree" && !detailData.tree.length)
+      (tab === "tree" && !detailData.tree.length) ||
+      (tab === "branches" && !detailData.branches.length) ||
+      (tab === "status" && detailData.statusSummary === null) ||
+      (tab === "gitignore" && detailData.gitignore === null)
     ) {
       await loadDetail(detailRepo, tab);
     }
@@ -943,7 +1591,16 @@ function App() {
   function closeDetail() {
     setDetailRepo(null);
     setActiveTab("overview");
-    setDetailData({ logs: [], license: null, commits: [], readme: null, tree: [] });
+    setDetailData({
+      logs: [],
+      license: null,
+      commits: [],
+      readme: null,
+      tree: [],
+      branches: [],
+      statusSummary: null,
+      gitignore: null,
+    });
   }
 
   function renderTree(nodes, depth = 0) {
@@ -989,6 +1646,7 @@ function App() {
     loadRepositories();
     loadScheduler();
     loadPullTasks();
+    loadDiskDrives();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -996,6 +1654,7 @@ function App() {
     return () => {
       Object.values(taskPollTimersRef.current).forEach((timer) => clearInterval(timer));
       taskPollTimersRef.current = {};
+      stopDiskScanPolling();
     };
   }, []);
 
@@ -1008,8 +1667,19 @@ function App() {
   }, [pullTasks, taskDetailModal.open, taskDetailModal.task?.taskId]);
 
   const repositoryCountText = useMemo(() => `共 ${repositories.length} 个仓库`, [repositories]);
+  const languageOptions = useMemo(() => {
+    const set = new Set();
+    repositories.forEach((r) => {
+      if (r.language) set.add(r.language);
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [repositories]);
+  const recentPaths = settingsForm.recentPaths || scheduler.recentPaths || [];
   const sortedRepositories = useMemo(() => {
-    const list = [...repositories];
+    let list = [...repositories];
+    if (favoriteOnly) {
+      list = list.filter((r) => r.favorite || r.pinned);
+    }
     if (!sortConfig?.key || sortConfig.key === "index") return list;
     list.sort((a, b) => {
       const rawA = getSortValue(a, sortConfig.key);
@@ -1027,38 +1697,108 @@ function App() {
       return 0;
     });
     return list;
-  }, [repositories, sortConfig]);
+  }, [repositories, sortConfig, favoriteOnly]);
   const totalPages = Math.max(Math.ceil(sortedRepositories.length / pageSize), 1);
   const pagedRepositories = useMemo(() => {
     const start = (currentPage - 1) * pageSize;
     return sortedRepositories.slice(start, start + pageSize);
   }, [sortedRepositories, currentPage, pageSize]);
-  return (
-    <div className="page">
-      <header className="header">
-        <h1>Git 仓库本地管理系统</h1>
-        <p>{repositoryCountText}</p>
-        <div className="view-switch">
-          <button type="button" className={view === "repos" ? "tab active" : "tab"} onClick={() => setView("repos")}>
-            仓库
-          </button>
-          <button
-            type="button"
-            className={view === "stats" ? "tab active" : "tab"}
-            onClick={async () => {
-              setView("stats");
-              await loadStats();
-            }}
-          >
-            统计
-          </button>
-        </div>
-      </header>
 
-      {view === "repos" ? (
-        <>
+  const currentNav = NAV_FLAT.find((item) => item.key === view) || NAV_FLAT[0];
+
+  async function navigateTo(nextView) {
+    setView(nextView);
+    setActionMenuRepoId(null);
+    if (nextView === "stats") await loadStats();
+    if (nextView === "repos") await loadRepositories();
+    if (nextView === "scheduler") await loadScheduler();
+    if (nextView === "remote") await loadPullTasks();
+    if (nextView === "tasks") {
+      await loadTasksCenter();
+      await loadPullTasks();
+    }
+    if (nextView === "tags") {
+      await loadTags();
+      await loadRepositories();
+    }
+    if (nextView === "audit") await loadAuditLogs();
+    if (nextView === "credentials") await loadCredentials();
+    if (nextView === "settings" || nextView === "add-local" || nextView === "disk-scan" || nextView === "about") {
+      await loadScheduler();
+    }
+  }
+
+  return (
+    <div className="app-shell">
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      <ConfirmModal
+        open={confirmDialog.open}
+        title={confirmDialog.mode === "destroy" ? "删除仓库（含磁盘）" : "从列表移除"}
+        message={
+          confirmDialog.mode === "destroy"
+            ? "将删除列表记录和磁盘中的仓库文件，且不可恢复。请确认路径无误。"
+            : "仅从列表移除该仓库，不会删除磁盘文件。"
+        }
+        path={confirmDialog.repo?.localPath}
+        confirmLabel={confirmDialog.mode === "destroy" ? "确认删除磁盘" : "确认移除"}
+        danger={confirmDialog.mode === "destroy"}
+        onConfirm={handleConfirmDialog}
+        onCancel={closeConfirmDialog}
+      />
+      <aside className="sidebar">
+        <div className="sidebar-brand">
+          <div className="brand-mark">HG</div>
+          <div>
+            <strong>HuazeGitManager</strong>
+            <p>Git 管理平台</p>
+          </div>
+        </div>
+        <nav className="sidebar-nav">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.title} className="nav-group">
+              <div className="nav-group-title">{group.title}</div>
+              {group.items.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  className={view === item.key ? "nav-item active" : "nav-item"}
+                  onClick={() => navigateTo(item.key)}
+                >
+                  <span className="nav-item-label">{item.label}</span>
+                  <span className="nav-item-desc">{item.desc}</span>
+                </button>
+              ))}
+            </div>
+          ))}
+        </nav>
+        <div className="sidebar-foot">
+          <span>仓库 {repositories.length}</span>
+          <span>端口 8050</span>
+        </div>
+      </aside>
+
+      <div className="main-area">
+        <header className="topbar">
+          <div>
+            <h1>{currentNav.label}</h1>
+            <p>{currentNav.desc}</p>
+          </div>
+          <div className="topbar-meta">
+            <span className="meta-pill">{repositoryCountText}</span>
+            {loading ? <span className="meta-pill">加载中...</span> : null}
+          </div>
+        </header>
+
+        <main className="content">
+          {message ? <p className="message">{message}</p> : null}
+
+          {view === "add-local" ? (
           <section className="panel">
         <h2>添加仓库</h2>
+        <PathChips
+          paths={recentPaths}
+          onPick={(path) => setFormData((prev) => ({ ...prev, localPath: path }))}
+        />
         <form onSubmit={handleSubmit} className="form form-grid-3">
           <input
             value={formData.localPath}
@@ -1084,7 +1824,150 @@ function App() {
           </button>
         </form>
           </section>
+          ) : null}
 
+          {view === "disk-scan" ? (
+          <section className="panel">
+            <h2>磁盘扫描导入</h2>
+            <p className="muted">选择磁盘或目录，自动扫描其中的 Git / Gitee 仓库，并批量整理到仓库列表。</p>
+            <PathChips
+              paths={recentPaths}
+              onPick={(path) => setDiskScanForm((prev) => ({ ...prev, rootPath: path }))}
+            />
+            <div className="disk-scan-form">
+              <input
+                value={diskScanForm.rootPath}
+                onChange={(event) =>
+                  setDiskScanForm((prev) => ({ ...prev, rootPath: event.target.value }))
+                }
+                placeholder="扫描根目录（例如：D:/ 或 D:/code）"
+              />
+              <button
+                type="button"
+                onClick={handlePickDiskScanFolder}
+                disabled={folderDialogBusy || isBusy("pickDiskScanFolder")}
+              >
+                选择目录
+              </button>
+              <label className="disk-depth-field">
+                <span>扫描深度</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="12"
+                  value={diskScanForm.maxDepth}
+                  onChange={(event) =>
+                    setDiskScanForm((prev) => ({
+                      ...prev,
+                      maxDepth: Math.max(1, Math.min(12, Number(event.target.value) || 6)),
+                    }))
+                  }
+                />
+              </label>
+              <button
+                type="button"
+                onClick={handleStartDiskScan}
+                disabled={isBusy("diskScanCreate") || diskScanTask?.status === "running"}
+              >
+                {diskScanTask?.status === "running" || isBusy("diskScanCreate") ? "扫描中..." : "开始扫描"}
+              </button>
+              {diskScanTask?.status === "running" ? (
+                <button type="button" className="ghost-btn" onClick={handleCancelDiskScan}>
+                  取消扫描
+                </button>
+              ) : null}
+            </div>
+            {diskDrives.length ? (
+              <div className="disk-drive-row">
+                <span className="muted">快捷磁盘：</span>
+                {diskDrives.map((drive) => (
+                  <button
+                    key={drive.path}
+                    type="button"
+                    className="ghost-btn disk-drive-btn"
+                    onClick={() =>
+                      setDiskScanForm((prev) => ({ ...prev, rootPath: drive.path }))
+                    }
+                  >
+                    {drive.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {diskScanTask ? (
+              <div className="disk-scan-result">
+                <p className="muted">
+                  状态：{diskScanTask.status} ｜ 已扫描目录 {diskScanTask.scannedDirs || 0} ｜
+                  发现仓库 {diskScanTask.foundCount || 0} ｜ 可导入 {diskScanTask.newCount || 0} ｜
+                  已存在 {diskScanTask.existsCount || 0}
+                </p>
+                {(diskScanTask.items || []).length ? (
+                  <>
+                    <div className="batch-sync-actions">
+                      <button type="button" className="ghost-btn" onClick={selectAllNewDiskScanItems}>
+                        全选新增项
+                      </button>
+                      <button type="button" className="ghost-btn" onClick={clearDiskScanSelection}>
+                        清空选择
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleImportDiskScan}
+                        disabled={!diskScanSelectedPaths.length || isBusy("diskImport")}
+                      >
+                        {isBusy("diskImport")
+                          ? "导入中..."
+                          : `导入选中（${diskScanSelectedPaths.length}）`}
+                      </button>
+                    </div>
+                    <div className="table-wrap">
+                      <table className="repo-table">
+                        <thead>
+                          <tr>
+                            <th style={{ width: "56px" }}>选择</th>
+                            <th style={{ width: "180px" }}>仓库名</th>
+                            <th>本地路径</th>
+                            <th style={{ width: "280px" }}>远程地址</th>
+                            <th style={{ width: "100px" }}>状态</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(diskScanTask.items || []).map((item) => {
+                            const checked = diskScanSelectedPaths.includes(item.localPath);
+                            return (
+                              <tr key={item.localPath}>
+                                <td>
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={item.alreadyExists}
+                                    onChange={() => toggleDiskScanItem(item.localPath)}
+                                  />
+                                </td>
+                                <td title={item.name}>{item.name}</td>
+                                <td title={item.localPath}>{item.localPath}</td>
+                                <td title={item.remoteUrl || ""}>{item.remoteUrl || "-"}</td>
+                                <td>
+                                  <span className={item.alreadyExists ? "muted" : "risk-low"}>
+                                    {item.alreadyExists ? "已存在" : "可导入"}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                ) : diskScanTask.status === "finished" ? (
+                  <p className="muted">未发现 Git 仓库，可尝试增大扫描深度或更换目录。</p>
+                ) : null}
+              </div>
+            ) : null}
+          </section>
+          ) : null}
+
+          {view === "remote" ? (
           <section className="panel">
             <h2>互联网仓库</h2>
             <form onSubmit={handleRemoteSync} className="form remote-form remote-form-grid">
@@ -1257,6 +2140,15 @@ function App() {
                 </div>
               ) : null}
             </div>
+          </section>
+          ) : null}
+
+          {view === "scheduler" ? (
+          <section className="panel">
+            <h2>定时更新</h2>
+            <p className="muted">
+              全局开关会驱动后端调度循环，并与各仓库「定时设置」共同生效：全局关闭时不会自动跑；开启后按全局间隔扫描，并执行已启用的单仓计划。
+            </p>
             <div className="scheduler-card">
               <div className="scheduler-grid">
                 <label className="checkbox-line scheduler-switch">
@@ -1269,7 +2161,7 @@ function App() {
                       saveScheduler(next);
                     }}
                   />
-                  开启定时拉取更新
+                  开启全局定时拉取（驱动后端循环）
                 </label>
                 <label className="inline-field scheduler-interval">
                   间隔(分钟)
@@ -1322,9 +2214,58 @@ function App() {
                 </ul>
               </div>
             ) : null}
+            <div className="stats-card" style={{ marginTop: 12 }}>
+              <div className="toolbar">
+                <h3 style={{ margin: 0 }}>运行历史</h3>
+                <button type="button" className="ghost-btn" onClick={handleClearHistory}>
+                  清空历史
+                </button>
+              </div>
+              {(scheduler.runHistory || []).length ? (
+                <div className="table-wrap">
+                  <table className="repo-table">
+                    <thead>
+                      <tr>
+                        <th>开始时间</th>
+                        <th>结束时间</th>
+                        <th>成功</th>
+                        <th>失败</th>
+                        <th>总数</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(scheduler.runHistory || []).map((item, idx) => (
+                        <tr key={`${item.startedAt}-${idx}`}>
+                          <td>{item.startedAt ? new Date(item.startedAt).toLocaleString() : "-"}</td>
+                          <td>{item.finishedAt ? new Date(item.finishedAt).toLocaleString() : "-"}</td>
+                          <td className="risk-low">{item.successCount ?? "-"}</td>
+                          <td className="risk-high">{item.failCount ?? "-"}</td>
+                          <td>{item.total ?? "-"}</td>
+                          <td>
+                            <button
+                              type="button"
+                              className="ghost-btn"
+                              onClick={() => handleDeleteHistory(item.startedAt)}
+                              disabled={!item.startedAt}
+                            >
+                              删除
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="muted">暂无运行历史</p>
+              )}
+            </div>
           </section>
+          ) : null}
 
-          <section className="panel">
+          {view === "repos" ? (
+          <section className="panel panel-fill">
         <div className="toolbar">
           <h2>仓库列表</h2>
           <div className="search-row">
@@ -1338,18 +2279,27 @@ function App() {
             </button>
             <button
               type="button"
-              onClick={handleRefreshAllStatus}
-              disabled={isBusy("refreshAllStatus") || !repositories.length}
+              onClick={handleBatchRefreshGitStatus}
+              disabled={isBusy("refreshGitStatus") || !repositories.length}
             >
-              {isBusy("refreshAllStatus") ? "刷新中..." : "刷新状态"}
+              {isBusy("refreshGitStatus") ? "刷新中..." : "刷新Git状态"}
+            </button>
+            <button type="button" className="ghost-btn" onClick={() => handleExportRepos("json")}>
+              导出 JSON
+            </button>
+            <button type="button" className="ghost-btn" onClick={() => handleExportRepos("csv")}>
+              导出 CSV
+            </button>
+            <button type="button" className="ghost-btn" onClick={loadDuplicates}>
+              查重
             </button>
             <select value={languageFilter} onChange={(e) => setLanguageFilter(e.target.value)}>
               <option value="">全部语言</option>
-              <option value="JavaScript">JavaScript</option>
-              <option value="TypeScript">TypeScript</option>
-              <option value="Python">Python</option>
-              <option value="Go">Go</option>
-              <option value="Java">Java</option>
+              {languageOptions.map((lang) => (
+                <option key={lang} value={lang}>
+                  {lang}
+                </option>
+              ))}
             </select>
             <select value={riskFilter} onChange={(e) => setRiskFilter(e.target.value)}>
               <option value="">全部风险</option>
@@ -1357,6 +2307,17 @@ function App() {
               <option value="medium">中风险</option>
               <option value="high">高风险</option>
             </select>
+            <label className="checkbox-line">
+              <input
+                type="checkbox"
+                checked={favoriteOnly}
+                onChange={(e) => {
+                  setFavoriteOnly(e.target.checked);
+                  setCurrentPage(1);
+                }}
+              />
+              仅收藏
+            </label>
             <button type="button" onClick={handleBatchScan} disabled={isBusy("batchScan") || !selectedIds.length}>
               批量扫描
             </button>
@@ -1365,7 +2326,32 @@ function App() {
             </button>
           </div>
         </div>
-        {message ? <p className="message">{message}</p> : null}
+        {showDuplicates ? (
+          <div className="stats-card" style={{ marginBottom: 12 }}>
+            <div className="toolbar">
+              <h3 style={{ margin: 0 }}>重复仓库</h3>
+              <button type="button" className="ghost-btn" onClick={() => setShowDuplicates(false)}>
+                关闭
+              </button>
+            </div>
+            {(duplicates || []).length ? (
+              <ul className="detail-list">
+                {duplicates.map((group, idx) => (
+                  <li key={idx}>
+                    <strong>{group.key || group.remoteUrl || group.name || `组 ${idx + 1}`}</strong>
+                    <p className="muted">
+                      {(group.items || group.repos || [])
+                        .map((r) => r.name || r.localPath || r.id)
+                        .join(" · ") || JSON.stringify(group)}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="muted">未发现重复项</p>
+            )}
+          </div>
+        ) : null}
         <div className="table-wrap">
           <table className="repo-table">
             <colgroup>
@@ -1410,7 +2396,20 @@ function App() {
                       onChange={() => toggleSelect(repo.id)}
                     />
                   </td>
-                  <td>{repo.name}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className={`star-btn ${(repo.favorite || repo.pinned) ? "active" : ""}`}
+                      title={(repo.favorite || repo.pinned) ? "取消收藏" : "收藏"}
+                      onClick={() => handleToggleFavorite(repo)}
+                    >
+                      ★
+                    </button>
+                    <span title={repo.name}>{repo.name}</span>
+                  </td>
+                  <td>
+                    <StatusBadge gitStatus={repo.gitStatus} />
+                  </td>
                   <td>{Number(repo.sizeInfo?.totalSizeMB || 0)} MB</td>
                   <td className="truncate-cell" title={repo.description || "暂无备注"}>
                     {repo.description || "暂无备注"}
@@ -1465,21 +2464,66 @@ function App() {
                       <button type="button" onClick={() => loadDetail(repo, "overview")}>
                         详情
                       </button>
-                      <button type="button" onClick={() => handleRescan(repo.id)} disabled={isBusy(`rescan:${repo.id}`)}>
-                        刷新
-                      </button>
-                      <button type="button" onClick={() => handleRemoveRepository(repo.id)} disabled={isBusy(`remove:${repo.id}`)}>
-                        移除
-                      </button>
-                      <button type="button" onClick={() => handleDeleteRepository(repo.id)} disabled={isBusy(`delete:${repo.id}`)}>
-                        删除
-                      </button>
-                      <button type="button" onClick={() => openScheduleModal(repo)}>
-                        定时设置
-                      </button>
-                      <button type="button" onClick={() => handleRunSingleSchedule(repo)} disabled={isBusy(`scheduleRun:${repo.id}`)}>
+                      <button
+                        type="button"
+                        onClick={() => handleRunSingleSchedule(repo)}
+                        disabled={isBusy(`scheduleRun:${repo.id}`)}
+                      >
                         立即更新
                       </button>
+                      <div className="action-menu-wrap">
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          onClick={() =>
+                            setActionMenuRepoId((prev) => (prev === repo.id ? null : repo.id))
+                          }
+                        >
+                          更多
+                        </button>
+                        <ActionMenu
+                          open={actionMenuRepoId === repo.id}
+                          onClose={() => setActionMenuRepoId(null)}
+                          items={[
+                            {
+                              key: "refresh",
+                              label: "刷新状态",
+                              onClick: () => handleRefreshRepoStatus(repo),
+                            },
+                            {
+                              key: "remote",
+                              label: "远程检测",
+                              onClick: () => handleRemoteCheck(repo),
+                            },
+                            {
+                              key: "schedule",
+                              label: "定时设置",
+                              onClick: () => openScheduleModal(repo),
+                            },
+                            {
+                              key: "favorite",
+                              label: repo.favorite || repo.pinned ? "取消收藏" : "收藏",
+                              onClick: () => handleToggleFavorite(repo),
+                            },
+                            {
+                              key: "export",
+                              label: "导出单仓信息",
+                              onClick: () => handleExportSingleRepo(repo),
+                            },
+                            {
+                              key: "remove",
+                              label: "移除",
+                              onClick: () => openConfirmRemove(repo),
+                            },
+                            {
+                              key: "destroy",
+                              label: "删除（磁盘）",
+                              danger: true,
+                              onClick: () => openConfirmDestroy(repo),
+                            },
+                          ]}
+                        />
+                      </div>
                     </div>
                   </td>
                 </tr>
@@ -1518,14 +2562,14 @@ function App() {
           </button>
         </div>
           </section>
+          ) : null}
 
-        </>
-      ) : (
+          {view === "stats" ? (
         <section className="panel">
           <h2>统计面板</h2>
           {stats ? (
             <>
-              <div className="stats-overview">
+              <div className="stats-overview stats-overview-wide">
                 <div className="stats-kpi">
                   <span>仓库总数</span>
                   <strong>{stats.totalCount}</strong>
@@ -1533,6 +2577,22 @@ function App() {
                 <div className="stats-kpi">
                   <span>总大小 (MB)</span>
                   <strong>{stats.totalSizeMB}</strong>
+                </div>
+                <div className="stats-kpi">
+                  <span>有改动</span>
+                  <strong>{stats.dirtyCount ?? 0}</strong>
+                </div>
+                <div className="stats-kpi">
+                  <span>落后远程</span>
+                  <strong>{stats.behindCount ?? 0}</strong>
+                </div>
+                <div className="stats-kpi">
+                  <span>异常/损坏</span>
+                  <strong>{stats.brokenCount ?? 0}</strong>
+                </div>
+                <div className="stats-kpi">
+                  <span>收藏</span>
+                  <strong>{stats.favoriteCount ?? 0}</strong>
                 </div>
               </div>
               <div className="stats-grid">
@@ -1554,10 +2614,387 @@ function App() {
               </div>
             </>
           ) : (
-            <p className="muted">点击统计后加载数据</p>
+            <p className="muted">点击左侧「数据统计」后加载数据</p>
           )}
         </section>
-      )}
+          ) : null}
+
+          {view === "tasks" ? (
+            <section className="panel">
+              <h2>任务中心</h2>
+              <p className="muted">
+                运行中任务 {tasksCenter?.runningCount ?? 0} ｜ 全局定时：
+                {tasksCenter?.scheduler?.autoPullEnabled ? "开启" : "关闭"}
+              </p>
+              <div className="batch-sync-actions" style={{ marginBottom: 12 }}>
+                <button type="button" onClick={loadTasksCenter}>
+                  刷新任务
+                </button>
+                <button type="button" className="ghost-btn" onClick={() => navigateTo("remote")}>
+                  去批量拉取
+                </button>
+                <button type="button" className="ghost-btn" onClick={() => navigateTo("disk-scan")}>
+                  去磁盘扫描
+                </button>
+              </div>
+              <div className="stats-card">
+                <h3>远程批量任务</h3>
+                {(tasksCenter?.remoteBatchTasks || pullTasks || []).length ? (
+                  <div className="table-wrap">
+                    <table className="repo-table">
+                      <thead>
+                        <tr>
+                          <th>仓库</th>
+                          <th>状态</th>
+                          <th>进度</th>
+                          <th>开始</th>
+                          <th>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(tasksCenter?.remoteBatchTasks || pullTasks).map((task) => (
+                          <tr key={task.taskId}>
+                            <td className="truncate-cell" title={getTaskRepoSummary(task)}>
+                              {getTaskRepoSummary(task)}
+                            </td>
+                            <td>{task.status}</td>
+                            <td>
+                              {task.completed}/{task.total}（{task.progress || 0}%）
+                            </td>
+                            <td>{task.startedAt ? new Date(task.startedAt).toLocaleString() : "-"}</td>
+                            <td>
+                              <div className="action-cell">
+                                <button type="button" className="ghost-btn" onClick={() => openTaskDetail(task)}>
+                                  详情
+                                </button>
+                                {task.status === "running" ? (
+                                  <button
+                                    type="button"
+                                    className="ghost-btn"
+                                    onClick={() => handleCancelPullTask(task.taskId)}
+                                  >
+                                    取消
+                                  </button>
+                                ) : null}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="muted">暂无远程批量任务</p>
+                )}
+              </div>
+              <div className="stats-card" style={{ marginTop: 12 }}>
+                <h3>磁盘扫描任务</h3>
+                {(tasksCenter?.diskScanTasks || []).length ? (
+                  <div className="table-wrap">
+                    <table className="repo-table">
+                      <thead>
+                        <tr>
+                          <th>根目录</th>
+                          <th>状态</th>
+                          <th>发现</th>
+                          <th>开始</th>
+                          <th>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {tasksCenter.diskScanTasks.map((task) => (
+                          <tr key={task.taskId}>
+                            <td className="truncate-cell" title={task.rootPath}>
+                              {task.rootPath || "-"}
+                            </td>
+                            <td>{task.status}</td>
+                            <td>{task.foundCount ?? 0}</td>
+                            <td>{task.startedAt ? new Date(task.startedAt).toLocaleString() : "-"}</td>
+                            <td>
+                              <button
+                                type="button"
+                                className="ghost-btn"
+                                onClick={async () => {
+                                  try {
+                                    const detail = await request(`/api/repositories/disk-scan/${task.taskId}`);
+                                    setDiskScanTask(detail);
+                                    navigateTo("disk-scan");
+                                  } catch (error) {
+                                    notify(error.message, "error");
+                                  }
+                                }}
+                              >
+                                查看
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="muted">暂无磁盘扫描任务</p>
+                )}
+              </div>
+            </section>
+          ) : null}
+
+          {view === "tags" ? (
+            <section className="panel">
+              <h2>标签分组</h2>
+              <p className="muted">在仓库列表勾选后可批量打标；也可在此查看标签分布。</p>
+              <div className="form form-grid-3" style={{ marginBottom: 12 }}>
+                <input
+                  value={tagBatchForm.tags}
+                  onChange={(e) => setTagBatchForm((prev) => ({ ...prev, tags: e.target.value }))}
+                  placeholder="标签，逗号分隔"
+                  className="field-span-2"
+                />
+                <select
+                  value={tagBatchForm.mode}
+                  onChange={(e) => setTagBatchForm((prev) => ({ ...prev, mode: e.target.value }))}
+                >
+                  <option value="add">追加</option>
+                  <option value="set">覆盖</option>
+                  <option value="remove">移除</option>
+                </select>
+                <button type="button" onClick={handleBatchTags} disabled={isBusy("batchTags")}>
+                  对已选 {selectedIds.length} 个仓库执行
+                </button>
+              </div>
+              <div className="stats-list">
+                {tagsList.map((tag) => (
+                  <div key={tag.name} className="stats-item">
+                    <span>{tag.name}</span>
+                    <span>{tag.count}</span>
+                  </div>
+                ))}
+                {!tagsList.length ? <p className="muted">暂无标签</p> : null}
+              </div>
+              <div className="table-wrap" style={{ marginTop: 12 }}>
+                <table className="repo-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: 56 }}>选择</th>
+                      <th>仓库</th>
+                      <th>标签</th>
+                      <th>路径</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {repositories.map((repo) => (
+                      <tr key={repo.id}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.includes(repo.id)}
+                            onChange={() => toggleSelect(repo.id)}
+                          />
+                        </td>
+                        <td>{repo.name}</td>
+                        <td>{(repo.tags || []).join(", ") || "-"}</td>
+                        <td className="truncate-cell" title={repo.localPath}>
+                          {repo.localPath}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          ) : null}
+
+          {view === "audit" ? (
+            <section className="panel">
+              <h2>审计日志</h2>
+              <button type="button" className="ghost-btn" onClick={loadAuditLogs} style={{ marginBottom: 10 }}>
+                刷新
+              </button>
+              <div className="table-wrap">
+                <table className="repo-table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>类型</th>
+                      <th>状态</th>
+                      <th>仓库</th>
+                      <th>目标</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {auditLogs.map((log) => (
+                      <tr key={log.operationId || `${log.startedAt}-${log.type}`}>
+                        <td>{log.startedAt ? new Date(log.startedAt).toLocaleString() : "-"}</td>
+                        <td>{log.type}</td>
+                        <td className={log.status === "success" ? "risk-low" : log.status === "failed" ? "risk-high" : ""}>
+                          {log.status}
+                        </td>
+                        <td>{log.repoName || log.repoId || "-"}</td>
+                        <td className="truncate-cell" title={log.target || ""}>
+                          {log.target || "-"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {!auditLogs.length ? <p className="muted">暂无审计日志</p> : null}
+              </div>
+            </section>
+          ) : null}
+
+          {view === "credentials" ? (
+            <section className="panel">
+              <h2>凭证与环境</h2>
+              {(credentials?.tips || []).map((tip) => (
+                <p key={tip} className="muted">
+                  · {tip}
+                </p>
+              ))}
+              <div className="schedule-grid" style={{ marginTop: 12 }}>
+                <label className="field-block">
+                  <span>HTTP 代理</span>
+                  <input
+                    value={settingsForm.httpProxy}
+                    onChange={(e) => setSettingsForm((prev) => ({ ...prev, httpProxy: e.target.value }))}
+                    placeholder="例如 http://127.0.0.1:7890"
+                  />
+                </label>
+                <label className="field-block">
+                  <span>HTTPS 代理</span>
+                  <input
+                    value={settingsForm.httpsProxy}
+                    onChange={(e) => setSettingsForm((prev) => ({ ...prev, httpsProxy: e.target.value }))}
+                    placeholder="例如 http://127.0.0.1:7890"
+                  />
+                </label>
+              </div>
+              <div className="schedule-action-row">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleSaveSettings({
+                      httpProxy: settingsForm.httpProxy,
+                      httpsProxy: settingsForm.httpsProxy,
+                    })
+                  }
+                  disabled={isBusy("saveSettings")}
+                >
+                  保存代理设置
+                </button>
+              </div>
+              <p className="muted" style={{ marginTop: 8 }}>
+                访问令牌已配置：{credentials?.accessTokenEnabled ? "是" : "否"}（可在「设置」中修改）
+              </p>
+            </section>
+          ) : null}
+
+          {view === "settings" ? (
+            <section className="panel">
+              <h2>系统设置</h2>
+              <div className="schedule-grid">
+                <label className="field-block">
+                  <span>更新策略</span>
+                  <select
+                    value={settingsForm.updateStrategy}
+                    onChange={(e) => setSettingsForm((prev) => ({ ...prev, updateStrategy: e.target.value }))}
+                  >
+                    <option value="ff-only">ff-only</option>
+                    <option value="rebase">rebase</option>
+                    <option value="merge">merge</option>
+                  </select>
+                </label>
+                <label className="field-block">
+                  <span>最大并发 workers</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="16"
+                    value={settingsForm.maxWorkers}
+                    onChange={(e) =>
+                      setSettingsForm((prev) => ({ ...prev, maxWorkers: Number(e.target.value || 1) }))
+                    }
+                  />
+                </label>
+                <label className="field-block">
+                  <span>默认扫描深度</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="12"
+                    value={settingsForm.defaultScanDepth}
+                    onChange={(e) =>
+                      setSettingsForm((prev) => ({
+                        ...prev,
+                        defaultScanDepth: Number(e.target.value || 6),
+                      }))
+                    }
+                  />
+                </label>
+                <label className="field-block">
+                  <span>访问令牌 Access Token</span>
+                  <input
+                    type="password"
+                    value={settingsForm.accessToken}
+                    onChange={(e) => setSettingsForm((prev) => ({ ...prev, accessToken: e.target.value }))}
+                    placeholder="写入 localStorage 与后端设置"
+                  />
+                </label>
+                <label className="checkbox-line">
+                  <input
+                    type="checkbox"
+                    checked={settingsForm.allowStash}
+                    onChange={(e) => setSettingsForm((prev) => ({ ...prev, allowStash: e.target.checked }))}
+                  />
+                  允许 stash（allowStash）
+                </label>
+                <label className="checkbox-line">
+                  <input
+                    type="checkbox"
+                    checked={settingsForm.skipIfDirty}
+                    onChange={(e) => setSettingsForm((prev) => ({ ...prev, skipIfDirty: e.target.checked }))}
+                  />
+                  脏工作区跳过（skipIfDirty）
+                </label>
+                <label className="checkbox-line">
+                  <input
+                    type="checkbox"
+                    checked={settingsForm.notifyOnTaskDone}
+                    onChange={(e) =>
+                      setSettingsForm((prev) => ({ ...prev, notifyOnTaskDone: e.target.checked }))
+                    }
+                  />
+                  任务完成通知（notifyOnTaskDone）
+                </label>
+              </div>
+              <div className="schedule-action-row">
+                <button type="button" onClick={() => handleSaveSettings()} disabled={isBusy("saveSettings")}>
+                  保存设置
+                </button>
+              </div>
+              <div style={{ marginTop: 12 }}>
+                <h3>最近路径</h3>
+                <PathChips paths={settingsForm.recentPaths} onPick={() => {}} label="recentPaths" />
+                {!settingsForm.recentPaths?.length ? <p className="muted">暂无 recentPaths</p> : null}
+              </div>
+            </section>
+          ) : null}
+
+          {view === "about" ? (
+            <section className="panel">
+              <h2>关于 / 备份</h2>
+              <p>
+                <strong>HuazeGitManager</strong> 版本 <strong>1.0</strong>
+              </p>
+              <p className="muted">
+                当前正式后端为 Django（端口 8050）。仓库内 Node server 为遗留实现，默认未使用。
+              </p>
+              <button type="button" onClick={handleBackup} disabled={isBusy("backup")}>
+                {isBusy("backup") ? "备份中..." : "备份数据库"}
+              </button>
+            </section>
+          ) : null}
+        </main>
+      </div>
 
       {detailRepo ? (
         <div className="modal-mask" onClick={closeDetail}>
@@ -1596,6 +3033,11 @@ function App() {
                       </button>
                     ) : null}
                   </div>
+                  <p>
+                    Git 状态：
+                    <StatusBadge gitStatus={detailRepo.gitStatus} />
+                  </p>
+                  <p>标签：{(detailRepo.tags || []).join(", ") || "无"}</p>
                   <p>语言：{detailRepo.language || "未知"}</p>
                   <p>框架：{detailRepo.projectInfo?.framework || "未知"}</p>
                   <p>许可证风险：{detailRepo.licenseInfo?.riskLevel || "unknown"}</p>
@@ -1603,6 +3045,44 @@ function App() {
                   <p>活跃度：{detailRepo.activityInfo?.commitFrequency || "未知"}</p>
                   <p>简介：{detailRepo.readmeSummary || "暂无"}</p>
                 </div>
+              ) : null}
+
+              {activeTab === "branches" ? (
+                <div>
+                  <p className="muted">
+                    当前分支：{detailRepo.gitInfo?.currentBranch || detailRepo.gitStatus?.currentBranch || "unknown"}
+                  </p>
+                  <ul className="detail-list">
+                    {(detailData.branches || []).map((branch) => (
+                      <li key={branch} className="copy-line">
+                        <span>{branch}</span>
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          onClick={() => handleCheckoutBranch(branch)}
+                          disabled={isBusy(`checkout:${detailRepo.id}`)}
+                        >
+                          切换
+                        </button>
+                      </li>
+                    ))}
+                    {!detailData.branches?.length ? <li className="muted">暂无分支数据</li> : null}
+                  </ul>
+                </div>
+              ) : null}
+
+              {activeTab === "status" ? (
+                <div>
+                  <pre className="code-block">
+                    {detailData.statusSummary
+                      ? JSON.stringify(detailData.statusSummary, null, 2)
+                      : "暂无工作区摘要"}
+                  </pre>
+                </div>
+              ) : null}
+
+              {activeTab === "gitignore" ? (
+                <pre className="code-block">{detailData.gitignore?.content || "未找到 .gitignore"}</pre>
               ) : null}
 
               {activeTab === "license" ? (
@@ -1659,10 +3139,22 @@ function App() {
                 </div>
               ) : null}
 
-              {activeTab === "github" ? (
+              {activeTab === "remotes" ? (
                 <div>
+                  {(detailRepo.gitStatus?.remotes || []).length ? (
+                    <ul className="detail-list">
+                      {detailRepo.gitStatus.remotes.map((remote) => (
+                        <li key={remote.name || remote.fetchUrl}>
+                          <strong>{remote.name || "remote"}</strong>
+                          <p className="muted">fetch：{remote.fetchUrl || "-"}</p>
+                          <p className="muted">push：{remote.pushUrl || "-"}</p>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
                   {detailRepo.githubMeta ? (
                     <>
+                      <h4>GitHub 元数据</h4>
                       <p>
                         仓库：{detailRepo.githubMeta.owner}/{detailRepo.githubMeta.repo}
                       </p>
@@ -1671,9 +3163,10 @@ function App() {
                       <p>Issues：{detailRepo.githubMeta.openIssues || 0}</p>
                       <p>主页：{detailRepo.githubMeta.homepage || "无"}</p>
                     </>
-                  ) : (
-                    <p className="muted">暂无 GitHub 元数据</p>
-                  )}
+                  ) : null}
+                  {!detailRepo.gitStatus?.remotes?.length && !detailRepo.githubMeta ? (
+                    <p className="muted">暂无远程信息（可先刷新 Git 状态）</p>
+                  ) : null}
                 </div>
               ) : null}
 

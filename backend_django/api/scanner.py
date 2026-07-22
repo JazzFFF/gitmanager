@@ -231,4 +231,10 @@ def scan_repository(local_path: str, remote_url=None) -> dict:
     result["licenseInfo"] = detect_license(absolute)
     result["projectInfo"] = analyze_project(absolute)
     result["activityInfo"] = analyze_activity(git_info)
+    try:
+        from .git_ops import inspect_git_status
+
+        result["gitStatus"] = inspect_git_status(absolute)
+    except Exception:
+        result["gitStatus"] = {"syncState": "unknown", "healthLevel": "unknown"}
     return result

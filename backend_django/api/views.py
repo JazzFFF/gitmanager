@@ -13,6 +13,7 @@ from django.views.decorators.http import require_GET
 from .scanner import now_iso, scan_repository
 from .services import (
     build_tree,
+    discover_git_repos,
     ensure_git_repo,
     execute_auto_pull,
     normalize_remote_url,
@@ -21,11 +22,45 @@ from .services import (
     pull_repo,
     remove_repo_files,
 )
-from .storage import read_kv, read_logs, read_repositories, read_settings, write_kv, write_settings
+from .git_ops import (
+    checkout_branch,
+    check_remote_reachability,
+    find_duplicate_repos,
+    get_working_tree_summary,
+    inspect_git_status,
+    read_gitignore,
+    smart_update_repo,
+)
+from .storage import read_kv, read_logs, read_repositories, read_settings, remember_recent_path, write_kv, write_settings
 from .storage import delete_repository_by_id, get_repository_by_id, upsert_repository
 
 REMOTE_BATCH_TASKS = {}
 REMOTE_BATCH_TASKS_LOCK = threading.RLock()
+DISK_SCAN_TASKS = {}
+DISK_SCAN_TASKS_LOCK = threading.RLock()
+
+
+def persist_disk_scan_tasks():
+    with DISK_SCAN_TASKS_LOCK:
+        all_tasks = list(DISK_SCAN_TASKS.values())
+    all_tasks.sort(key=lambda x: x.get("startedAt") or "", reverse=True)
+    write_kv("disk_scan_tasks", all_tasks[:30])
+
+
+def load_disk_scan_tasks():
+    saved = read_kv("disk_scan_tasks", [])
+    if not isinstance(saved, list):
+        return
+    with DISK_SCAN_TASKS_LOCK:
+        for task in saved:
+            if isinstance(task, dict) and task.get("taskId"):
+                # Running tasks cannot resume after restart
+                if task.get("status") == "running":
+                    task = {**task, "status": "cancelled", "message": "进程重启，扫描已中断", "endedAt": now_iso()}
+                DISK_SCAN_TASKS[task["taskId"]] = task
+
+
+load_disk_scan_tasks()
 
 
 def persist_batch_tasks():
@@ -246,7 +281,7 @@ def create_remote_batch_task(data):
             persist_batch_tasks()
             return result
 
-        workers = min(max(len(task["items"]), 1), 6)
+        workers = min(max(len(task["items"]), 1), int(read_settings().get("maxWorkers") or 6))
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = {executor.submit(run_one, item): item for item in task["items"]}
             for fut in as_completed(futures):
@@ -295,6 +330,14 @@ def stats(_request):
         "projectTypeDistribution": group(repos, lambda r: (r.get("projectInfo") or {}).get("projectType") or "未知"),
         "activityDistribution": group(repos, lambda r: (r.get("activityInfo") or {}).get("status") or "unknown"),
         "topSizeRepositories": [{"id": r["id"], "name": r.get("name"), "sizeMB": float((r.get("sizeInfo") or {}).get("totalSizeMB") or 0)} for r in sorted(repos, key=lambda x: float((x.get("sizeInfo") or {}).get("totalSizeMB") or 0), reverse=True)[:10]],
+        "dirtyCount": len([r for r in repos if (r.get("gitStatus") or {}).get("dirty")]),
+        "behindCount": len([r for r in repos if int((r.get("gitStatus") or {}).get("behind") or 0) > 0]),
+        "brokenCount": len([r for r in repos if (r.get("gitStatus") or {}).get("broken")]),
+        "favoriteCount": len([r for r in repos if r.get("favorite") or r.get("pinned")]),
+        "staleCount": len([
+            r for r in repos
+            if not r.get("schedule", {}).get("lastRunAt") and not r.get("lastScannedAt")
+        ]),
     }
     return ok(data)
 
@@ -316,13 +359,30 @@ def scheduler(request):
     if request.method == "POST":
         data = body(request)
         current = read_settings()
+        strategy = data.get("updateStrategy", current.get("updateStrategy"))
+        if strategy not in ["ff-only", "rebase", "merge"]:
+            strategy = current.get("updateStrategy") or "ff-only"
         next_data = {
             **current,
+            **{k: data[k] for k in data.keys() if k in current or k in [
+                "autoPullEnabled", "intervalMinutes", "accessToken", "updateStrategy",
+                "allowStash", "skipIfDirty", "maxWorkers", "httpProxy", "httpsProxy",
+                "recentPaths", "defaultScanDepth", "notifyOnTaskDone",
+            ]},
             "autoPullEnabled": data.get("autoPullEnabled") if isinstance(data.get("autoPullEnabled"), bool) else current["autoPullEnabled"],
             "intervalMinutes": max(int(data.get("intervalMinutes") or current.get("intervalMinutes") or 60), 1),
+            "updateStrategy": strategy,
+            "allowStash": bool(data.get("allowStash")) if "allowStash" in data else current.get("allowStash"),
+            "skipIfDirty": bool(data.get("skipIfDirty")) if "skipIfDirty" in data else current.get("skipIfDirty", True),
+            "maxWorkers": min(max(int(data.get("maxWorkers") or current.get("maxWorkers") or 6), 1), 16),
+            "accessToken": str(data.get("accessToken") if "accessToken" in data else current.get("accessToken") or ""),
+            "httpProxy": str(data.get("httpProxy") if "httpProxy" in data else current.get("httpProxy") or ""),
+            "httpsProxy": str(data.get("httpsProxy") if "httpsProxy" in data else current.get("httpsProxy") or ""),
+            "defaultScanDepth": min(max(int(data.get("defaultScanDepth") or current.get("defaultScanDepth") or 6), 1), 12),
+            "notifyOnTaskDone": bool(data.get("notifyOnTaskDone")) if "notifyOnTaskDone" in data else current.get("notifyOnTaskDone", True),
         }
         write_settings(next_data)
-        return ok(next_data, "定时更新配置已保存")
+        return ok(next_data, "配置已保存")
     return fail("Method Not Allowed", 405)
 
 
@@ -373,6 +433,7 @@ def system_select_folder(_request):
         root.destroy()
         if not picked:
             return fail("未选择文件夹或系统不支持目录选择器", 400)
+        remember_recent_path(picked)
         return ok({"path": picked})
     except Exception:
         return fail("未选择文件夹或系统不支持目录选择器", 400)
@@ -727,7 +788,7 @@ def repositories_batch_pull(request):
             return {"id": repo_id, "success": False, "message": str(e)}
 
     results = []
-    workers = min(max(len(ids), 1), 8)
+    workers = min(max(len(ids), 1), int(read_settings().get("maxWorkers") or 8))
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_map = {executor.submit(run_one, repo_id): repo_id for repo_id in ids}
         for fut in as_completed(future_map):
@@ -949,7 +1010,7 @@ def remote_batch_sync_retry_failed(request, task_id):
             persist_batch_tasks()
             return result
 
-        workers = min(max(len(failed_items), 1), 6)
+        workers = min(max(len(failed_items), 1), int(read_settings().get("maxWorkers") or 6))
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = {executor.submit(run_one, item): item for item in failed_items}
             for fut in as_completed(futures):
@@ -971,3 +1032,531 @@ def remote_batch_sync_retry_failed(request, task_id):
 
     threading.Thread(target=run_retry_batch, daemon=True).start()
     return ok({"taskId": task_id}, "失败项已在原任务中重试")
+
+
+@require_GET
+def system_list_drives(_request):
+    drives = []
+    if os.name == "nt":
+        import string
+
+        for letter in string.ascii_uppercase:
+            root = f"{letter}:\\"
+            if os.path.exists(root):
+                drives.append({"path": root, "label": f"{letter}:"})
+    else:
+        drives.append({"path": "/", "label": "/"})
+        home = str(Path.home())
+        drives.append({"path": home, "label": "Home"})
+        for common in ["/home", "/opt", "/srv", "/var/www"]:
+            if os.path.isdir(common) and not any(d["path"] == common for d in drives):
+                drives.append({"path": common, "label": common})
+    return ok(drives)
+
+
+def _existing_repo_path_set():
+    existing = set()
+    for repo in read_repositories():
+        try:
+            existing.add(str(Path(repo.get("localPath") or "").resolve()).lower())
+        except Exception:
+            continue
+    return existing
+
+
+def _annotate_disk_scan_items(items):
+    existing = _existing_repo_path_set()
+    annotated = []
+    for item in items:
+        path = str(Path(item.get("localPath") or "").resolve())
+        already = path.lower() in existing
+        annotated.append(
+            {
+                **item,
+                "localPath": path,
+                "alreadyExists": already,
+                "status": "exists" if already else "new",
+            }
+        )
+    return annotated
+
+
+@csrf_exempt
+def repositories_disk_scan_create(request):
+    if request.method != "POST":
+        return fail("Method Not Allowed", 405)
+    data = body(request)
+    root_path = str(data.get("rootPath") or data.get("path") or "").strip()
+    if not root_path:
+        return fail("rootPath 必填", 400)
+    try:
+        max_depth = int(data.get("maxDepth") or 6)
+    except Exception:
+        max_depth = 6
+    max_depth = max(1, min(max_depth, 12))
+
+    task_id = str(uuid.uuid4())
+    task = {
+        "taskId": task_id,
+        "status": "running",
+        "cancelRequested": False,
+        "rootPath": str(Path(root_path).resolve()) if os.path.exists(root_path) else root_path,
+        "maxDepth": max_depth,
+        "startedAt": now_iso(),
+        "endedAt": None,
+        "scannedDirs": 0,
+        "foundCount": 0,
+        "newCount": 0,
+        "existsCount": 0,
+        "message": "",
+        "items": [],
+    }
+    with DISK_SCAN_TASKS_LOCK:
+        DISK_SCAN_TASKS[task_id] = task
+
+    def run_scan():
+        def should_cancel():
+            with DISK_SCAN_TASKS_LOCK:
+                return bool(task.get("cancelRequested"))
+
+        def on_progress(scanned_dirs, found_count):
+            with DISK_SCAN_TASKS_LOCK:
+                task["scannedDirs"] = scanned_dirs
+                task["foundCount"] = found_count
+
+        try:
+            result = discover_git_repos(
+                root_path,
+                max_depth=max_depth,
+                should_cancel=should_cancel,
+                on_progress=on_progress,
+            )
+            items = _annotate_disk_scan_items(result.get("items") or [])
+            with DISK_SCAN_TASKS_LOCK:
+                task["rootPath"] = result.get("rootPath") or task["rootPath"]
+                task["scannedDirs"] = result.get("scannedDirs") or 0
+                task["items"] = items
+                task["foundCount"] = len(items)
+                task["newCount"] = sum(1 for x in items if not x.get("alreadyExists"))
+                task["existsCount"] = sum(1 for x in items if x.get("alreadyExists"))
+                task["status"] = "cancelled" if task.get("cancelRequested") else "finished"
+                task["endedAt"] = now_iso()
+                task["message"] = (
+                    f"扫描完成：发现 {task['foundCount']} 个仓库，"
+                    f"新增可导入 {task['newCount']}，已存在 {task['existsCount']}"
+                )
+            persist_disk_scan_tasks()
+        except Exception as e:
+            with DISK_SCAN_TASKS_LOCK:
+                task["status"] = "failed"
+                task["endedAt"] = now_iso()
+                task["message"] = str(e)
+            persist_disk_scan_tasks()
+
+    threading.Thread(target=run_scan, daemon=True).start()
+    persist_disk_scan_tasks()
+    return ok({"taskId": task_id}, "磁盘扫描任务已创建", status=201)
+
+
+@require_GET
+def repositories_disk_scan_detail(_request, task_id):
+    with DISK_SCAN_TASKS_LOCK:
+        task = DISK_SCAN_TASKS.get(task_id)
+        if not task:
+            return fail("扫描任务不存在", 404)
+        snapshot = dict(task)
+    if snapshot.get("items"):
+        items = _annotate_disk_scan_items(snapshot["items"])
+        snapshot["items"] = items
+        snapshot["foundCount"] = len(items)
+        snapshot["newCount"] = sum(1 for x in items if not x.get("alreadyExists"))
+        snapshot["existsCount"] = sum(1 for x in items if x.get("alreadyExists"))
+        with DISK_SCAN_TASKS_LOCK:
+            stored = DISK_SCAN_TASKS.get(task_id)
+            if stored and stored.get("status") != "running":
+                stored["items"] = items
+                stored["foundCount"] = snapshot["foundCount"]
+                stored["newCount"] = snapshot["newCount"]
+                stored["existsCount"] = snapshot["existsCount"]
+    return ok(snapshot)
+
+
+@csrf_exempt
+def repositories_disk_scan_cancel(request, task_id):
+    if request.method != "POST":
+        return fail("Method Not Allowed", 405)
+    with DISK_SCAN_TASKS_LOCK:
+        task = DISK_SCAN_TASKS.get(task_id)
+        if not task:
+            return fail("扫描任务不存在", 404)
+        if task.get("status") != "running":
+            return fail("任务未在运行中", 400)
+        task["cancelRequested"] = True
+        persist_disk_scan_tasks()
+        return ok({"taskId": task_id}, "已请求取消扫描")
+
+
+@csrf_exempt
+def repositories_disk_import(request):
+    if request.method != "POST":
+        return fail("Method Not Allowed", 405)
+    data = body(request)
+    paths = data.get("paths")
+    if not isinstance(paths, list) or not paths:
+        return fail("paths 必须是非空数组", 400)
+    description = (data.get("description") or "").strip()
+    tags = data.get("tags") if isinstance(data.get("tags"), list) else []
+    skip_existing = data.get("skipExisting", True)
+
+    existing_paths = _existing_repo_path_set()
+    imported = []
+    skipped = []
+    failed = []
+
+    for raw in paths:
+        path = str(raw or "").strip()
+        if not path:
+            continue
+        try:
+            absolute = ensure_git_repo(path)
+            key = absolute.lower()
+            if skip_existing and key in existing_paths:
+                skipped.append({"localPath": absolute, "reason": "已在仓库列表中"})
+                continue
+            scanned = scan_repository(absolute)
+            final_desc = description or (
+                scanned.get("readmeSummary")
+                or f"{(scanned.get('projectInfo') or {}).get('projectType', '未知项目')}（{(scanned.get('projectInfo') or {}).get('framework', '未知框架')}）"
+            )
+            now = now_iso()
+            created = {
+                "id": str(uuid.uuid4()),
+                **scanned,
+                "description": final_desc,
+                "tags": tags,
+                "schedule": normalize_schedule(None),
+                "addedAt": now,
+                "lastScannedAt": now,
+            }
+            upsert_repository(created)
+            existing_paths.add(key)
+            imported.append({"id": created["id"], "name": created.get("name"), "localPath": absolute})
+        except Exception as e:
+            failed.append({"localPath": path, "reason": str(e)})
+
+    return ok(
+        {
+            "importedCount": len(imported),
+            "skippedCount": len(skipped),
+            "failedCount": len(failed),
+            "imported": imported,
+            "skipped": skipped,
+            "failed": failed,
+        },
+        f"导入完成：成功 {len(imported)}，跳过 {len(skipped)}，失败 {len(failed)}",
+    )
+
+
+@require_GET
+def repositories_disk_scan_list(_request):
+    with DISK_SCAN_TASKS_LOCK:
+        tasks = list(DISK_SCAN_TASKS.values())
+    tasks.sort(key=lambda x: x.get("startedAt") or "", reverse=True)
+    return ok(tasks[:30])
+
+
+@require_GET
+def tasks_center(_request):
+    with REMOTE_BATCH_TASKS_LOCK:
+        remote_tasks = list(REMOTE_BATCH_TASKS.values())
+    with DISK_SCAN_TASKS_LOCK:
+        disk_tasks = list(DISK_SCAN_TASKS.values())
+    remote_tasks.sort(key=lambda x: x.get("startedAt") or "", reverse=True)
+    disk_tasks.sort(key=lambda x: x.get("startedAt") or "", reverse=True)
+    settings = read_settings()
+    return ok(
+        {
+            "remoteBatchTasks": remote_tasks[:20],
+            "diskScanTasks": disk_tasks[:20],
+            "scheduler": {
+                "autoPullEnabled": settings.get("autoPullEnabled"),
+                "intervalMinutes": settings.get("intervalMinutes"),
+                "lastRunAt": settings.get("lastRunAt"),
+                "lastRunSummary": settings.get("lastRunSummary"),
+            },
+            "runningCount": len([t for t in remote_tasks + disk_tasks if t.get("status") == "running"]),
+        }
+    )
+
+
+@csrf_exempt
+def repository_refresh_status(request, repo_id):
+    if request.method != "POST":
+        return fail("Method Not Allowed", 405)
+    cur = get_repository_by_id(repo_id)
+    if not cur:
+        return fail("仓库不存在", 404)
+    status = inspect_git_status(cur.get("localPath") or "")
+    updated = {**cur, "gitStatus": status, "lastScannedAt": now_iso()}
+    upsert_repository(updated)
+    return ok(updated, "状态已刷新")
+
+
+@csrf_exempt
+def repositories_batch_refresh_status(request):
+    if request.method != "POST":
+        return fail("Method Not Allowed", 405)
+    data = body(request)
+    ids = data.get("ids") if isinstance(data.get("ids"), list) else None
+    repos = read_repositories()
+    if ids:
+        repos = [r for r in repos if r.get("id") in ids]
+    updated_list = []
+    for repo in repos:
+        status = inspect_git_status(repo.get("localPath") or "")
+        updated = {**repo, "gitStatus": status}
+        upsert_repository(updated)
+        updated_list.append(updated)
+    return ok({"count": len(updated_list), "items": updated_list}, "批量状态刷新完成")
+
+
+@csrf_exempt
+def repository_remote_check(request, repo_id):
+    if request.method != "POST":
+        return fail("Method Not Allowed", 405)
+    cur = get_repository_by_id(repo_id)
+    if not cur:
+        return fail("仓库不存在", 404)
+    result = check_remote_reachability(cur.get("localPath") or "")
+    status = inspect_git_status(cur.get("localPath") or "")
+    status["remoteReachable"] = result.get("reachable")
+    updated = {**cur, "gitStatus": status}
+    upsert_repository(updated)
+    return ok({"reachability": result, "repository": updated})
+
+
+@csrf_exempt
+def repository_smart_update(request, repo_id):
+    if request.method != "POST":
+        return fail("Method Not Allowed", 405)
+    cur = get_repository_by_id(repo_id)
+    if not cur:
+        return fail("仓库不存在", 404)
+    data = body(request)
+    settings = read_settings()
+    step, error, finalize = operation_logger(
+        "repo-smart-update",
+        repo_id=cur.get("id"),
+        repo_name=cur.get("name"),
+        target=cur.get("remoteUrl"),
+    )
+    try:
+        result = smart_update_repo(
+            cur["localPath"],
+            strategy=data.get("strategy") or settings.get("updateStrategy"),
+            allow_stash=data.get("allowStash") if "allowStash" in data else settings.get("allowStash"),
+            skip_if_dirty=data.get("skipIfDirty") if "skipIfDirty" in data else settings.get("skipIfDirty", True),
+        )
+        step("智能更新执行", {"strategy": result.get("strategy"), "success": result.get("success")})
+        if not result.get("success"):
+            error(result.get("message") or "更新失败", {"errorClass": result.get("errorClass")})
+            finalize("failed")
+            at = now_iso()
+            failed = {
+                **cur,
+                "gitStatus": result.get("status") or inspect_git_status(cur["localPath"]),
+                "schedule": normalize_schedule(
+                    {
+                        **(cur.get("schedule") or {}),
+                        "lastRunAt": at,
+                        "lastResult": {
+                            "success": False,
+                            "message": result.get("message"),
+                            "at": at,
+                            "errorClass": result.get("errorClass"),
+                        },
+                    }
+                ),
+            }
+            upsert_repository(failed)
+            return fail(result.get("message") or "更新失败", 400)
+        scanned = scan_repository(cur["localPath"], cur.get("remoteUrl"))
+        at = now_iso()
+        updated = {
+            **cur,
+            **scanned,
+            "gitStatus": result.get("status"),
+            "schedule": normalize_schedule(
+                {
+                    **(cur.get("schedule") or {}),
+                    "lastRunAt": at,
+                    "lastResult": {
+                        "success": True,
+                        "message": result.get("message") or "更新成功",
+                        "at": at,
+                        "impact": result.get("impact"),
+                        "strategy": result.get("strategy"),
+                    },
+                }
+            ),
+            "lastScannedAt": at,
+        }
+        upsert_repository(updated)
+        finalize("success")
+        return ok({"repository": updated, "result": result}, "智能更新完成")
+    except Exception as e:
+        error(str(e))
+        finalize("failed")
+        return fail(str(e), 500)
+
+
+@csrf_exempt
+def repository_checkout(request, repo_id):
+    if request.method != "POST":
+        return fail("Method Not Allowed", 405)
+    cur = get_repository_by_id(repo_id)
+    if not cur:
+        return fail("仓库不存在", 404)
+    data = body(request)
+    branch = str(data.get("branch") or "").strip()
+    if not branch:
+        return fail("branch 必填", 400)
+    result = checkout_branch(cur["localPath"], branch, create=bool(data.get("create")))
+    if not result.get("success"):
+        return fail(result.get("message") or "切换分支失败", 400)
+    scanned = scan_repository(cur["localPath"], cur.get("remoteUrl"))
+    updated = {**cur, **scanned, "gitStatus": result.get("status"), "lastScannedAt": now_iso()}
+    upsert_repository(updated)
+    return ok(updated, result.get("message"))
+
+
+@require_GET
+def repository_status_summary(request, repo_id):
+    cur = get_repository_by_id(repo_id)
+    if not cur:
+        return fail("仓库不存在", 404)
+    return ok(get_working_tree_summary(cur.get("localPath") or ""))
+
+
+@require_GET
+def repository_gitignore(request, repo_id):
+    cur = get_repository_by_id(repo_id)
+    if not cur:
+        return fail("仓库不存在", 404)
+    return ok({"content": read_gitignore(cur.get("localPath") or "")})
+
+
+@require_GET
+def repositories_duplicates(_request):
+    return ok(find_duplicate_repos(read_repositories()))
+
+
+@require_GET
+def repositories_export(request):
+    fmt = str(request.GET.get("format") or "json").lower()
+    repos = read_repositories()
+    if fmt == "csv":
+        import csv
+        import io
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["id", "name", "localPath", "remoteUrl", "language", "branch", "tags", "favorite", "owner", "description"])
+        for r in repos:
+            writer.writerow(
+                [
+                    r.get("id"),
+                    r.get("name"),
+                    r.get("localPath"),
+                    r.get("remoteUrl"),
+                    r.get("language"),
+                    (r.get("gitInfo") or {}).get("currentBranch"),
+                    ",".join(r.get("tags") or []),
+                    bool(r.get("favorite")),
+                    r.get("owner") or "",
+                    (r.get("description") or "").replace("\n", " "),
+                ]
+            )
+        from django.http import HttpResponse
+
+        resp = HttpResponse(buf.getvalue(), content_type="text/csv; charset=utf-8")
+        resp["Content-Disposition"] = 'attachment; filename="repositories.csv"'
+        return resp
+    return ok(repos)
+
+
+@csrf_exempt
+def repositories_tags_batch(request):
+    if request.method != "POST":
+        return fail("Method Not Allowed", 405)
+    data = body(request)
+    ids = data.get("ids") if isinstance(data.get("ids"), list) else []
+    tags = data.get("tags") if isinstance(data.get("tags"), list) else []
+    mode = data.get("mode") or "set"  # set | add | remove
+    if not ids:
+        return fail("ids 必填", 400)
+    updated = []
+    for rid in ids:
+        cur = get_repository_by_id(rid)
+        if not cur:
+            continue
+        current_tags = list(cur.get("tags") or [])
+        clean_tags = [str(t).strip() for t in tags if str(t).strip()]
+        if mode == "add":
+            next_tags = list(dict.fromkeys([*current_tags, *clean_tags]))
+        elif mode == "remove":
+            remove_set = set(clean_tags)
+            next_tags = [t for t in current_tags if t not in remove_set]
+        else:
+            next_tags = clean_tags
+        item = {**cur, "tags": next_tags}
+        upsert_repository(item)
+        updated.append(item)
+    return ok(updated, f"已更新 {len(updated)} 个仓库标签")
+
+
+@csrf_exempt
+def system_settings(request):
+    return scheduler(request)
+
+
+@require_GET
+def system_credentials_guide(_request):
+    settings = read_settings()
+    return ok(
+        {
+            "tips": [
+                "优先在本机配置 Git Credential Manager / ssh-agent，本平台不存储明文密码。",
+                "HTTPS：可使用 Personal Access Token 代替密码。",
+                "SSH：确保 ssh-agent 已加载私钥，远程地址使用 git@ 形式。",
+                "公司网络可在设置中配置 HTTP/HTTPS 代理环境变量建议值。",
+            ],
+            "proxy": {
+                "httpProxy": settings.get("httpProxy") or "",
+                "httpsProxy": settings.get("httpsProxy") or "",
+            },
+            "updateStrategy": settings.get("updateStrategy"),
+            "skipIfDirty": settings.get("skipIfDirty", True),
+            "allowStash": settings.get("allowStash"),
+            "maxWorkers": settings.get("maxWorkers"),
+            "accessTokenEnabled": bool(settings.get("accessToken")),
+            "recentPaths": settings.get("recentPaths") or [],
+        }
+    )
+
+
+@csrf_exempt
+def system_backup(request):
+    if request.method != "POST":
+        return fail("Method Not Allowed", 405)
+    import shutil
+    from django.conf import settings as dj_settings
+
+    data_dir = Path(dj_settings.DATA_DIR)
+    db_path = data_dir / "app.db"
+    if not db_path.exists():
+        return fail("数据库文件不存在", 404)
+    stamp = now_iso().replace(":", "-")
+    backup_path = data_dir / f"app.backup.{stamp}.db"
+    shutil.copy2(db_path, backup_path)
+    return ok({"backupPath": str(backup_path)}, "备份完成")

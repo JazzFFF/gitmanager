@@ -147,8 +147,27 @@ def delete_repository_by_id(repo_id):
             return cur.rowcount
 
 
+DEFAULT_SETTINGS = {
+    "autoPullEnabled": False,
+    "intervalMinutes": 60,
+    "lastRunAt": None,
+    "lastRunSummary": None,
+    "runHistory": [],
+    "accessToken": "",
+    "updateStrategy": "ff-only",
+    "allowStash": False,
+    "skipIfDirty": True,
+    "maxWorkers": 6,
+    "httpProxy": "",
+    "httpsProxy": "",
+    "recentPaths": [],
+    "defaultScanDepth": 6,
+    "notifyOnTaskDone": True,
+}
+
+
 def read_settings():
-    default = {"autoPullEnabled": False, "intervalMinutes": 60, "lastRunAt": None, "lastRunSummary": None, "runHistory": []}
+    default = dict(DEFAULT_SETTINGS)
     with DB_LOCK:
         with conn() as c:
             row = c.execute("SELECT data FROM kv_store WHERE key='settings'").fetchone()
@@ -158,13 +177,36 @@ def read_settings():
         parsed = json.loads(row["data"])
     except Exception:
         return default
-    return {
-        "autoPullEnabled": bool(parsed.get("autoPullEnabled")),
-        "intervalMinutes": max(int(parsed.get("intervalMinutes") or 60), 1),
-        "lastRunAt": parsed.get("lastRunAt"),
-        "lastRunSummary": parsed.get("lastRunSummary"),
-        "runHistory": parsed.get("runHistory") if isinstance(parsed.get("runHistory"), list) else [],
-    }
+    if not isinstance(parsed, dict):
+        return default
+    merged = {**default, **parsed}
+    merged["autoPullEnabled"] = bool(merged.get("autoPullEnabled"))
+    merged["intervalMinutes"] = max(int(merged.get("intervalMinutes") or 60), 1)
+    merged["runHistory"] = merged.get("runHistory") if isinstance(merged.get("runHistory"), list) else []
+    merged["accessToken"] = str(merged.get("accessToken") or "")
+    strategy = str(merged.get("updateStrategy") or "ff-only")
+    if strategy not in ["ff-only", "rebase", "merge"]:
+        strategy = "ff-only"
+    merged["updateStrategy"] = strategy
+    merged["allowStash"] = bool(merged.get("allowStash"))
+    merged["skipIfDirty"] = bool(merged.get("skipIfDirty", True))
+    merged["maxWorkers"] = min(max(int(merged.get("maxWorkers") or 6), 1), 16)
+    merged["httpProxy"] = str(merged.get("httpProxy") or "")
+    merged["httpsProxy"] = str(merged.get("httpsProxy") or "")
+    merged["recentPaths"] = merged.get("recentPaths") if isinstance(merged.get("recentPaths"), list) else []
+    merged["defaultScanDepth"] = min(max(int(merged.get("defaultScanDepth") or 6), 1), 12)
+    merged["notifyOnTaskDone"] = bool(merged.get("notifyOnTaskDone", True))
+    return merged
+
+
+def remember_recent_path(path: str, limit=12):
+    path = str(path or "").strip()
+    if not path:
+        return
+    settings = read_settings()
+    recent = [path, *[p for p in (settings.get("recentPaths") or []) if p != path]]
+    settings["recentPaths"] = recent[:limit]
+    write_settings(settings)
 
 
 def write_settings(settings):
